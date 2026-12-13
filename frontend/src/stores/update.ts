@@ -38,6 +38,8 @@ interface UpdateState {
   error: string;
   /** 强制检查（用户点「检查更新」），会跳过本地节流。 */
   check: (force?: boolean) => Promise<void>;
+  /** 从联合检查结果同步状态，避免重复打 GitHub API。 */
+  sync: (latest: string, available: boolean, error?: string) => void;
   /** 进入应用时调用一次：10 分钟内不重复打 GitHub。 */
   checkIfStale: () => Promise<void>;
 }
@@ -75,6 +77,12 @@ export const useUpdate = create<UpdateState>((set, get) => ({
         error: err instanceof Error ? err.message : tr("检查更新失败"),
       });
     }
+  },
+
+  sync: (latest, available, error = "") => {
+    const result = { at: Date.now(), latest, available };
+    writeCache(result);
+    set({ ready: true, latest, available, error });
   },
 
   checkIfStale: async () => {

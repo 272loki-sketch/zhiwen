@@ -78,13 +78,52 @@ export interface AuthSession {
 
 export interface AppVersionPayload {
   current_version?: string;
+  image_version?: string;
   latest_version?: string;
+  latest_tag?: string;
+  release_name?: string;
+  release_url?: string;
+  release_notes?: string;
+  published_at?: string;
   update_available?: boolean;
+  can_hot_update?: boolean;
+  can_rollback?: boolean;
+  rollback_target_version?: string;
+  docker_rebuild_required?: boolean;
+  changed_docker_files?: string[];
+  docker_rebuild_command?: string;
   runtime_mode?: string;
   active_code_root?: string;
+  phase?: string;
+  progress?: number;
   running?: boolean;
   message?: string;
+  last_checked_at?: number;
+  check_error?: string;
+  last_update_result?: {
+    action?: string;
+    version?: string;
+    release_id?: string;
+    at?: number;
+    message?: string;
+  } | null;
   log?: string[];
+}
+
+export interface ChangelogEntry {
+  version: string;
+  date: string;
+  headline: string;
+  body: string;
+}
+
+export interface ChangelogPayload {
+  available?: boolean;
+  entries?: ChangelogEntry[];
+  content?: string;
+  text?: string;
+  current?: string;
+  path?: string;
 }
 
 export interface RuntimeStatus {
@@ -95,9 +134,17 @@ export interface RuntimeStatus {
   latest_version: string;
   target_version?: string;
   update_available: boolean;
+  last_checked_at?: number;
+  check_error?: string;
   running: boolean;
   message: string;
   log?: string[];
+}
+
+export interface AllUpdatesPayload {
+  app: AppVersionPayload;
+  camoufox: RuntimeStatus;
+  rea: RuntimeStatus;
 }
 
 export async function loadProviders(): Promise<ProviderRow[]> {
@@ -180,6 +227,10 @@ export function checkAppUpdate() {
   return post<AppVersionPayload>("/api/system/app/check-update");
 }
 
+export function checkAllUpdates() {
+  return post<AllUpdatesPayload>("/api/system/runtimes/check-updates");
+}
+
 export function applyUpdate(force = false) {
   return post<{ started?: boolean; message?: string }>("/api/system/app/update", { force });
 }
@@ -189,23 +240,29 @@ export function rollback(force = false) {
 }
 
 export function changelog() {
-  return get<{ available?: boolean; content?: string; text?: string; current?: string }>("/api/system/changelog");
+  return get<ChangelogPayload>("/api/system/changelog");
 }
 
 export function camoufoxStatus() {
   return get<RuntimeStatus>("/api/system/camoufox/status");
 }
 
-export function camoufoxAction(action: "install" | "repair") {
-  return post<{ started?: boolean; message?: string }>(`/api/system/camoufox/${action}`);
+export function camoufoxAction(action: "install" | "repair", payload?: { version?: string; mode?: string }) {
+  return post<{ started?: boolean; message?: string }>(
+    `/api/system/camoufox/${action}`,
+    action === "install" && payload ? payload : undefined
+  );
 }
 
 export function reaStatus() {
   return get<RuntimeStatus>("/api/system/rea/status");
 }
 
-export function reaAction(action: "install" | "repair") {
-  return post<{ started?: boolean; message?: string }>(`/api/system/rea/${action}`);
+export function reaAction(action: "install" | "repair", payload?: { version?: string; mode?: string }) {
+  return post<{ started?: boolean; message?: string }>(
+    `/api/system/rea/${action}`,
+    action === "install" && payload ? payload : undefined
+  );
 }
 
 export function reaLog() {

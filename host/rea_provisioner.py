@@ -55,6 +55,7 @@ class ReaProvisioner:
         self.log: list[str] = []
         self.latest_version = ""
         self.last_checked_at = 0.0
+        self.check_error = ""
         self._task: asyncio.Task[None] | None = None
         self._lock = asyncio.Lock()
         self._cached_ver_mtime: float = -1.0
@@ -152,7 +153,12 @@ class ReaProvisioner:
         elif not version and self.phase == "ready":
             self.phase = "idle"
             self.message = ""
-        latest = self.latest_version or REA_VERSION
+        if self.latest_version:
+            latest = self.latest_version
+        elif version and not is_newer_version(REA_VERSION, version):
+            latest = version
+        else:
+            latest = REA_VERSION
         update_available = bool(version and latest and is_newer_version(latest, version))
         return {
             "phase": self.phase,
@@ -165,6 +171,7 @@ class ReaProvisioner:
             "update_available": update_available,
             "size_bytes": size_bytes,
             "last_checked_at": self.last_checked_at,
+            "check_error": self.check_error,
             "node_version": node_ver,
             "home": SANDBOX_REA_HOME,
             "host_home": str(self.home),
@@ -191,6 +198,9 @@ class ReaProvisioner:
     def start_install(self, target_version: str = "", mode: str = "install") -> dict[str, Any]:
         if self._task and not self._task.done():
             return self.status()
+        effective_ver = target_version.strip()
+        if not effective_ver and mode == "update" and self.latest_version:
+            effective_ver = self.latest_version
         self.phase = "installing"
         self.mode = mode or "install"
         self.progress = 3
@@ -198,29 +208,35 @@ class ReaProvisioner:
         self.log = []
         self._cached_ver_mtime = -1.0
         self._cached_size_mtime = -1.0
-        self._task = asyncio.create_task(self._install(target_version=target_version.strip()))
+        self._task = asyncio.create_task(self._install(target_version=effective_ver))
         return self._build_status("", "", self._cached_size_bytes)
 
     async def check_update_async(self) -> dict[str, Any]:
         ver, _ = await asyncio.to_thread(self._probe_versions_sync)
         found = ""
+        self.check_error = ""
         try:
             async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
                 resp = await client.get(f"https://registry.npmjs.org/{REA_PACKAGE}/latest")
                 if resp.status_code == 200:
                     data = resp.json()
                     found = str(data.get("version") or "").strip()
+                else:
+                    self.check_error = f"npm registry 返回 HTTP {resp.status_code}"
+                    self._say(f"[rea] 检查 npm 上游版本失败：{self.check_error}")
         except Exception as exc:
+            self.check_error = str(exc)
             self._say(f"[rea] 检查 npm 上游版本失败：{exc}")
         if found:
             self.latest_version = found
-        elif not self.latest_version:
+        elif not self.latest_version and not self.check_error:
             self.latest_version = REA_VERSION
         self.last_checked_at = time.time()
-        if ver:
-            self._say(f"[rea] 本地 {ver} · 上游 {self.latest_version}")
-        else:
-            self._say(f"[rea] 尚未安装 · 上游 {self.latest_version}")
+        if not self.check_error:
+            if ver:
+                self._say(f"[rea] 本地 {ver} · 上游 {self.latest_version or ver}")
+            else:
+                self._say(f"[rea] 尚未安装 · 上游 {self.latest_version}")
         return await self.status_async()
 
     async def repair_async(self) -> dict[str, Any]:

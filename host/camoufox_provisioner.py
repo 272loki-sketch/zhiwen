@@ -16,6 +16,7 @@ import hashlib
 import json
 import os
 import platform
+import re
 import shutil
 import time
 import uuid
@@ -41,6 +42,18 @@ DEFAULT_PIN: dict[str, str] = {
 
 # Non-Windows font directories skipped during extraction (~1.06 GB saved; Camoufox launches with os="windows").
 _SKIP_FONT_PREFIXES = ("fonts/L/", "fonts/LM/", "fonts/M/")
+_SHA8_SUFFIX_RE = re.compile(r"-[0-9a-f]{8}$", re.IGNORECASE)
+
+
+def _is_compatible_camoufox_asset(name: str, suffix: str) -> bool:
+    """Only match `camoufox-*` release archives compatible with the sandbox `camoufox-bin` launcher.
+
+    Upstream `daijro/camoufox` transitioned newer tags (e.g. beta.45+) to `camoucat-*` zips that
+    ship `camoucat-bin` instead of `camoufox-bin`, which the installed `camoufox` Python package
+    cannot launch.
+    """
+    low = (name or "").strip().lower()
+    return low.startswith("camoufox-") and low.endswith(suffix.lower())
 
 
 class CamoufoxProvisioner:
@@ -61,6 +74,7 @@ class CamoufoxProvisioner:
         self.latest_version = ""
         self.latest_tag = ""
         self.last_checked_at = 0.0
+        self.check_error = ""
         self._last_known_version = ""
         self._cached_size_mtime = -1.0
         self._cached_size_bytes = 0
@@ -109,7 +123,7 @@ class CamoufoxProvisioner:
         if not bin_ok:
             return {"installed": False, "version": "", "active_rel": ""}
 
-        ver_label = install_dir.name
+        ver_label = _SHA8_SUFFIX_RE.sub("", install_dir.name)
         ver_file = install_dir / "version.json"
         if ver_file.is_file():
             try:
@@ -158,8 +172,17 @@ class CamoufoxProvisioner:
             self.phase = "idle"
             self.message = ""
         pin = await self._resolve_target_pin()
-        target_spec = f"{pin['version']}-{pin['build']}" if pin.get("version") and pin.get("build") else pin["tag"]
-        latest = self.latest_version or target_spec
+        target_spec = (
+            f"{pin['version']}-{pin['build']}"
+            if pin.get("version") and pin.get("build")
+            else pin["tag"].lstrip("v")
+        )
+        if self.latest_version:
+            latest = self.latest_version
+        elif installed and info["version"] and not is_newer_version(target_spec, info["version"]):
+            latest = info["version"]
+        else:
+            latest = target_spec
         update_available = bool(installed and latest and info["version"] and is_newer_version(latest, info["version"]))
         return {
             "phase": self.phase,
@@ -173,6 +196,7 @@ class CamoufoxProvisioner:
             "update_available": update_available,
             "size_bytes": size_bytes,
             "last_checked_at": self.last_checked_at,
+            "check_error": self.check_error,
             "home": SANDBOX_CAMOUFOX_CACHE,
             "host_home": str(self.cache_root),
             "message": self.message,
@@ -194,19 +218,23 @@ class CamoufoxProvisioner:
                 "update_available": False,
                 "size_bytes": self._cached_size_bytes,
                 "last_checked_at": self.last_checked_at,
+                "check_error": self.check_error,
                 "home": SANDBOX_CAMOUFOX_CACHE,
                 "message": self.message,
                 "log": self.log[-120:],
                 "running": True,
             }
+        effective_tag = version_tag.strip()
+        if not effective_tag and mode == "update" and (self.latest_tag or self.latest_version):
+            effective_tag = self.latest_tag or self.latest_version
         self.phase = "installing"
         self.mode = mode or "install"
         self.progress = 2
-        self.installing_version = version_tag.strip().lstrip("v") or f"{DEFAULT_PIN['version']}-{DEFAULT_PIN['build']}"
+        self.installing_version = effective_tag.lstrip("v") or f"{DEFAULT_PIN['version']}-{DEFAULT_PIN['build']}"
         self.message = "准备下载 Camoufox 浏览器…"
         self.log = []
         self._cached_size_mtime = -1.0
-        self._task = asyncio.create_task(self._install(override_tag=version_tag.strip()))
+        self._task = asyncio.create_task(self._install(override_tag=effective_tag))
         return {
             "phase": self.phase,
             "mode": self.mode,
@@ -219,11 +247,19 @@ class CamoufoxProvisioner:
             "update_available": False,
             "size_bytes": self._cached_size_bytes,
             "last_checked_at": self.last_checked_at,
+            "check_error": self.check_error,
             "home": SANDBOX_CAMOUFOX_CACHE,
             "message": self.message,
             "log": self.log[-120:],
             "running": True,
         }
+
+    def _github_headers(self) -> dict[str, str]:
+        headers = {"Accept": "application/vnd.github+json", "User-Agent": "jinghong/1.0"}
+        token = (os.environ.get("JINGHONG_GITHUB_TOKEN") or os.environ.get("GITHUB_TOKEN") or "").strip()
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        return headers
 
     async def check_update_async(self) -> dict[str, Any]:
         pin = await self._resolve_target_pin()
@@ -231,36 +267,50 @@ class CamoufoxProvisioner:
         arch = "arm64" if platform.machine().lower() in ("arm64", "aarch64") else "x86_64"
         suffix = f"lin.{arch}.zip"
         info = await asyncio.to_thread(self._inspect_installed_sync)
-        found_ver = ""
-        found_tag = ""
+        best_ver = ""
+        best_tag = ""
+        self.check_error = ""
         try:
-            headers = {"Accept": "application/vnd.github+json", "User-Agent": "jinghong/1.0"}
+            headers = self._github_headers()
             async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
-                resp = await client.get(f"https://api.github.com/repos/{repo}/releases?per_page=10", headers=headers)
+                resp = await client.get(f"https://api.github.com/repos/{repo}/releases?per_page=30", headers=headers)
                 if resp.status_code == 200:
-                    for rel in resp.json():
-                        if rel.get("draft"):
-                            continue
-                        assets = rel.get("assets") or []
-                        if any(str(a.get("name") or "").endswith(suffix) for a in assets):
-                            found_tag = str(rel.get("tag_name") or "").strip()
-                            found_ver = found_tag.lstrip("v")
-                            break
+                    payload = resp.json()
+                    if isinstance(payload, list):
+                        for rel in payload:
+                            if not isinstance(rel, dict) or rel.get("draft"):
+                                continue
+                            assets = rel.get("assets") or []
+                            if not any(_is_compatible_camoufox_asset(str(a.get("name") or ""), suffix) for a in assets):
+                                continue
+                            cand_tag = str(rel.get("tag_name") or "").strip()
+                            cand_ver = cand_tag.lstrip("v")
+                            if cand_ver and (not best_ver or is_newer_version(cand_ver, best_ver)):
+                                best_tag = cand_tag
+                                best_ver = cand_ver
+                elif resp.status_code == 403:
+                    self.check_error = "GitHub API 触发匿名限流（HTTP 403），可配置 JINGHONG_GITHUB_TOKEN 后重试"
+                    self._say(f"[camoufox] 检查上游版本失败：{self.check_error}")
+                else:
+                    self.check_error = f"GitHub API 返回 HTTP {resp.status_code}"
+                    self._say(f"[camoufox] 检查上游版本失败：{self.check_error}")
         except Exception as exc:
+            self.check_error = str(exc)
             self._say(f"[camoufox] 检查上游版本失败：{exc}")
-        if found_ver:
-            self.latest_version = found_ver
-            self.latest_tag = found_tag
-        elif not self.latest_version:
+        if best_ver:
+            self.latest_version = best_ver
+            self.latest_tag = best_tag
+        elif not self.latest_version and not self.check_error:
             self.latest_version = (
                 f"{pin['version']}-{pin['build']}" if pin.get("version") and pin.get("build") else pin["tag"].lstrip("v")
             )
             self.latest_tag = pin["tag"]
         self.last_checked_at = time.time()
-        if info["installed"]:
-            self._say(f"[camoufox] 本地 {info['version']} · 上游 {self.latest_version}")
-        else:
-            self._say(f"[camoufox] 尚未安装 · 目标 {self.latest_version}")
+        if not self.check_error:
+            if info["installed"]:
+                self._say(f"[camoufox] 本地 {info['version']} · 上游 {self.latest_version or info['version']}")
+            else:
+                self._say(f"[camoufox] 尚未安装 · 目标 {self.latest_version}")
         return await self.status_async()
 
     async def repair_async(self) -> dict[str, Any]:
@@ -381,7 +431,7 @@ class CamoufoxProvisioner:
                 self._say(f"[camoufox] 查询 GitHub Release: {repo} @ {tag} (lin.{arch})…")
 
                 api_url = f"https://api.github.com/repos/{repo}/releases/tags/{tag}"
-                headers = {"Accept": "application/vnd.github+json", "User-Agent": "jinghong/1.0"}
+                headers = self._github_headers()
                 async with httpx.AsyncClient(timeout=30.0, follow_redirects=True) as client:
                     resp = await client.get(api_url, headers=headers)
                     if resp.status_code != 200:
@@ -390,11 +440,11 @@ class CamoufoxProvisioner:
 
                 suffix = f"lin.{arch}.zip"
                 asset = next(
-                    (a for a in release.get("assets", []) if str(a.get("name") or "").endswith(suffix)),
+                    (a for a in release.get("assets", []) if _is_compatible_camoufox_asset(str(a.get("name") or ""), suffix)),
                     None,
                 )
                 if not asset:
-                    raise RuntimeError(f"Release {tag} 中未找到匹配架构的安装包 (*{suffix})")
+                    raise RuntimeError(f"Release {tag} 中未找到兼容的 Camoufox 安装包 (camoufox-*{suffix})")
 
                 dl_url = str(asset["browser_download_url"])
                 asset_name = str(asset["name"])
@@ -504,8 +554,10 @@ class CamoufoxProvisioner:
                 (self.camoufox_dir / ".0.5_FLAG").touch()
                 active_rel = f"browsers/{repo_name}/{folder_name}"
                 cfg_payload: dict[str, Any] = {"active_version": active_rel}
-                if override_tag:
-                    cfg_payload["pinned"] = f"{version}-{build}"
+                pin_spec = f"{pin['version']}-{pin['build']}" if pin.get("version") and pin.get("build") else pin["tag"].lstrip("v")
+                installed_spec = f"{version}-{build}"
+                if override_tag or (pin_spec and installed_spec != pin_spec):
+                    cfg_payload["pinned"] = installed_spec
                     cfg_payload["pinned_sha"] = sha256_hex
                 cfg_tmp = self.camoufox_dir / f".config.{uuid.uuid4().hex[:6]}.json"
                 cfg_tmp.write_text(
@@ -519,6 +571,7 @@ class CamoufoxProvisioner:
                     if child.name != folder_name:
                         shutil.rmtree(child, ignore_errors=True)
 
+                self._last_known_version = installed_spec
                 self._cached_size_mtime = -1.0
                 self.progress = 100
                 self.phase = "ready"

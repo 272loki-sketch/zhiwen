@@ -1,6 +1,6 @@
 import { tr } from "@/i18n";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { DndContext, PointerSensor, useSensor, useSensors, type DragEndEvent } from "@dnd-kit/core";
+import { DndContext, PointerSensor, useSensor, useSensors, type DragEndEvent, type DragStartEvent } from "@dnd-kit/core";
 import { Plus, Search, PanelLeftClose, FolderPlus } from "lucide-react";
 import { useUi } from "@/stores/ui";
 import { useRuns } from "@/stores/runs";
@@ -46,6 +46,7 @@ export function SessionSidebar() {
   const [renaming, setRenaming] = useState<{ kind: "run" | "folder"; id: string; value: string } | null>(null);
   const [folderDialog, setFolderDialog] = useState(false);
   const [folderName, setFolderName] = useState("");
+  const [draggingFromFolder, setDraggingFromFolder] = useState(false);
   const { confirm, confirmNode } = useConfirm();
   const rootRef = useRef<HTMLElement>(null);
   const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 4 } }));
@@ -100,7 +101,14 @@ export function SessionSidebar() {
     return { byFolder, loose };
   }, [filtered, folders]);
 
+  const onDragStart = (e: DragStartEvent) => {
+    const runId = String(e.active.data.current?.runId ?? "");
+    const run = source.find((item) => item.id === runId);
+    setDraggingFromFolder(Boolean(run?.folder_id));
+  };
+
   const onDragEnd = async (e: DragEndEvent) => {
+    setDraggingFromFolder(false);
     const runId = String(e.active.data.current?.runId ?? "");
     const folderId = String(e.over?.data.current?.folderId ?? "");
     if (!runId || !e.over) return;
@@ -349,7 +357,7 @@ export function SessionSidebar() {
         </div>
       </div>
 
-      <DndContext sensors={sensors} onDragEnd={onDragEnd}>
+      <DndContext sensors={sensors} onDragStart={onDragStart} onDragCancel={() => setDraggingFromFolder(false)} onDragEnd={onDragEnd}>
         <div className="min-h-0 flex-1 overflow-auto px-2 pb-3">
           {loading && !source.length && <p className="px-2 py-3 text-[11px] text-tx3">{tr("正在读取会话…")}</p>}
           {!loading && !filtered.length && (
@@ -375,11 +383,11 @@ export function SessionSidebar() {
               onFolderContext={(folder, e) => setMenu({ x: e.clientX, y: e.clientY, actions: folderActions(folder) })}
             />
           ))}
-          {(groups.loose.length > 0 || (folders.length > 0 && tab === "active" && !query.trim())) && (
+          {(groups.loose.length > 0 || draggingFromFolder) && (
             <FolderGroup
               folder={null}
               runs={groups.loose}
-              collapsed={Boolean(collapsed.__loose)}
+              collapsed={draggingFromFolder ? false : Boolean(collapsed.__loose)}
               onToggle={() => setCollapsed((c) => ({ ...c, __loose: !c.__loose }))}
               activeRunId={activeRunId}
               highlighted={groups.loose.some((run) => run.id === activeRunId)}

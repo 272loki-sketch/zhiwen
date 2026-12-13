@@ -326,6 +326,7 @@
       phase: "",
       progress: 0,
       message: "",
+      log: ["[12:00:00] [jinghong] 演示环境已就绪"],
       docker_rebuild_command: "git pull && docker compose up -d --build",
     },
     camoufox: {
@@ -834,7 +835,7 @@
     }
     if (route === "/api/system/docker/up") return jsonResponse({ ok: true, note: "演示环境不会执行 docker compose。" });
     if (route === "/api/system/rea/log") {
-      return jsonResponse({ phase: "ready", running: false, message: "已就绪", installed: true, version: rtState.rea.version, log: runtimeLog.join("\n") });
+      return jsonResponse({ phase: "ready", running: false, message: "已就绪", installed: true, version: rtState.rea.version, log: clone(runtimeLog) });
     }
 
     // --- auth
