@@ -100,7 +100,7 @@ interface EventsState {
 }
 
 const seen = new Map<string, number>();
-const terminalStatuses = new Set<RunStatus>(["completed", "stopped", "error"]);
+const terminalStatuses = new Set<RunStatus>(["completed", "validation_failed", "stopped", "error"]);
 
 function keyOf(runId: string, ev: any) {
   return [runId, ev.kind, ev.ts ?? 0, ev.msg_id ?? "", ev.step ?? "", ev.request_id ?? "", ev.tool_call_id ?? ev.call_id, ev.proposal_id].join("|");
@@ -405,7 +405,7 @@ export const useEvents = create<EventsState>((set, get) => ({
             durationMs: Number(ev.duration_ms ?? prev?.durationMs ?? 0) || 0,
             status: ev.skipped
               ? "skipped"
-              : ev.repeat_failure || isToolResultFailure(rawRes, ev.error)
+              : ev.repeat_failure || ev.ok === false || (ev.ok !== true && isToolResultFailure(rawRes, ev.error))
                 ? "fail"
                 : "ok",
             repeatFailure: Boolean(ev.repeat_failure),
@@ -436,8 +436,12 @@ export const useEvents = create<EventsState>((set, get) => ({
         }
       }
       if (ev.kind === "human_resumed") inferred = "running";
-      if (ev.kind === "status_change" && ev.status) inferred = ev.status;
-      if (ev.kind === "task_completion") inferred = ev.status || "completed";
+      if (ev.kind === "status_change" && ev.status) {
+        inferred = ev.status === "error" && String(inferred) === "validation_failed" ? "validation_failed" : ev.status;
+      }
+      if (ev.kind === "task_completion") {
+        inferred = ev.validation === "failed" ? "validation_failed" : (ev.status || "completed");
+      }
       if (ev.kind === "error" || ev.kind === "failure_breaker") inferred = "error";
       const activeRound = eventRounds[eventRounds.length - 1];
       if (activeRound) {
@@ -453,7 +457,7 @@ export const useEvents = create<EventsState>((set, get) => ({
       ) endedAt ||= Number(ev.ts) || 0;
       if (inferred !== "waiting_for_human") handoff = undefined;
     }
-    const runStatus = status ?? inferred;
+    const runStatus = status === "error" && inferred === "validation_failed" ? "validation_failed" : (status ?? inferred);
     const turns: Turn[] = [];
     const history = Array.isArray(messages) ? messages : [];
     const toolResultById = new Map<string, { content: string; name: string }>();
@@ -1020,7 +1024,7 @@ export const useEvents = create<EventsState>((set, get) => ({
         break;
       }
       case "task_completion": {
-        status = String(ev.status ?? "completed") as RunStatus;
+        status = (ev.validation === "failed" ? "validation_failed" : String(ev.status ?? "completed")) as RunStatus;
         const t = lastAssistant(turns);
         if (t) t.streaming = false;
         break;

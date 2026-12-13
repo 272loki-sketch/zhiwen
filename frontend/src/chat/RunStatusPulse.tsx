@@ -9,6 +9,7 @@ const MAP: Record<string, { tone: Tone; label: string; live: boolean }> = {
   browser: { tone: "browser", get label() { return tr("浏览器接管"); }, live: true },
   waiting_for_human: { tone: "hitl", get label() { return tr("等待人工"); }, live: true },
   completed: { tone: "done", get label() { return tr("已完成"); }, live: false },
+  validation_failed: { tone: "hitl", get label() { return tr("待核验"); }, live: false },
   stopped: { tone: "stop", get label() { return tr("已停止"); }, live: false },
   error: { tone: "fail", get label() { return tr("执行中断"); }, live: false },
   breaker: { tone: "fail", get label() { return tr("熔断"); }, live: false },

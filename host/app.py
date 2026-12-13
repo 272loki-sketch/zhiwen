@@ -28,6 +28,7 @@ from .auth import AuthManager, FAILURE_DELAY, auth_disabled, client_key, request
 from .camoufox_provisioner import CamoufoxProvisioner
 from .changelog import read_changelog
 from .docker_manager import DockerSandboxManager
+from .document_parser import parse_builtin_document
 from .llm_gateway import UnifiedLLMGateway
 from .log_utils import log_exception
 from .maildesk_bridge import MaildeskScopedGateway
@@ -213,6 +214,11 @@ class DocumentPatchPayload(BaseModel):
     confidence: Literal["low", "medium", "high"] | None = None
     source_run_id: str | None = None
     evidence: list[Any] | None = None
+
+
+class DocumentUploadPayload(BaseModel):
+    filename: str = ""
+    content: str = ""
 
 
 class ProposalPatchPayload(BaseModel):
@@ -723,10 +729,63 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
             "sites": store.list_document_sites(),
         }
 
-    # 必须注册在 /api/documents/{doc_id} 之前，否则 "template" 会被当成 doc_id 吞掉。
+    # 必须注册在 /api/documents/{doc_id} 之前，否则 "template" / "upload" 会被当成 doc_id 吞掉。
     @app.get("/api/documents/template")
     async def documents_template(lang: str = "") -> dict[str, Any]:
         return {"template": store.document_template(lang=lang)}
+
+    @app.post("/api/documents/upload")
+    async def documents_upload(payload: DocumentUploadPayload) -> dict[str, Any]:
+        try:
+            parsed = parse_builtin_document(payload.content, filename=payload.filename)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        existing_sites = {
+            str(row.get("site") or "").strip().lower(): str(row.get("site") or "").strip()
+            for row in store.list_document_sites()
+            if str(row.get("site") or "").strip()
+        }
+        parsed_site = parsed["site"]
+        matched_site = existing_sites.get(parsed_site.lower(), "")
+        target_site = matched_site or parsed_site
+        site_created = not bool(matched_site)
+
+        try:
+            doc = store.create_document(
+                site=target_site,
+                title=parsed["title"],
+                summary=parsed["summary"],
+                body_md=parsed["body_md"],
+                tags=parsed["tags"],
+                confidence=parsed["confidence"],
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        store.log_audit(
+            "document",
+            "upload",
+            {
+                "doc_id": doc["id"],
+                "site": target_site,
+                "site_created": site_created,
+                "filename": (payload.filename or "")[:120],
+            },
+        )
+        return {
+            "document": doc,
+            "site": target_site,
+            "site_created": site_created,
+            "parsed": {
+                "site": target_site,
+                "title": parsed["title"],
+                "summary": parsed["summary"],
+                "confidence": parsed["confidence"],
+                "tags": parsed["tags"],
+                "sections": parsed["sections"],
+            },
+        }
 
     @app.get("/api/documents/{doc_id}")
     async def documents_get(doc_id: str) -> dict[str, Any]:
