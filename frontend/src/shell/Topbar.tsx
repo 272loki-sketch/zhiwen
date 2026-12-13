@@ -29,6 +29,7 @@ const PULSE: Record<string, { cls: string; label: string; animate: boolean }> = 
   browser: { cls: "bg-teal/12 text-teal border-teal/24", get label() { return tr("浏览器接管"); }, animate: true },
   waiting_for_human: { cls: "bg-amber/13 text-amber border-amber/30", get label() { return tr("等待人工"); }, animate: true },
   completed: { cls: "bg-teal/12 text-teal border-teal/20", get label() { return tr("已完成"); }, animate: false },
+  validation_failed: { cls: "bg-amber/13 text-amber border-amber/30", get label() { return tr("待核验"); }, animate: false },
   stopped: { cls: "bg-accent/6 text-tx3 border-line", get label() { return tr("已停止"); }, animate: false },
   error: { cls: "bg-danger/12 text-danger border-danger/26", get label() { return tr("执行中断"); }, animate: false },
   idle: { cls: "bg-accent/5 text-tx3 border-line", get label() { return tr("待命"); }, animate: false },

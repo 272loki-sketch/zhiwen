@@ -1,7 +1,7 @@
 import { tr } from "@/i18n";
 import { getLocale } from "@/i18n/locale";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Download, FilePlus2, Pencil, RefreshCw, Search, Trash2 } from "lucide-react";
+import { AlertTriangle, Download, FilePlus2, Pencil, RefreshCw, Search, Trash2, Upload } from "lucide-react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { ApiError, del, get, listOf, patch, post } from "@/lib/api";
@@ -53,6 +53,12 @@ export function DocsView() {
   const [siteQuery, setSiteQuery] = useState("");
   const [editor, setEditor] = useState<EditorState | null>(null);
   const [saving, setSaving] = useState(false);
+  const [uploadOpen, setUploadOpen] = useState(false);
+  const [uploading, setUploading] = useState(false);
+  const [uploadError, setUploadError] = useState("");
+  const [dragOver, setDragOver] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const pendingSelectRef = useRef("");
   const reqSeq = useRef(0);
   const { confirm, confirmNode } = useConfirm();
 
@@ -70,7 +76,13 @@ export function DocsView() {
       const list = listOf<DocEntry>(data, ["documents", "items"]);
       setDocs(list);
       setSites(listOf<DocSite>(data, ["sites"]) || []);
-      setSelectedId((cur) => (cur && list.some((d) => d.id === cur) ? cur : list[0]?.id ?? ""));
+      const wanted = pendingSelectRef.current;
+      if (wanted && list.some((d) => d.id === wanted)) {
+        pendingSelectRef.current = "";
+        setSelectedId(wanted);
+      } else {
+        setSelectedId((cur) => (cur && list.some((d) => d.id === cur) ? cur : list[0]?.id ?? ""));
+      }
     } catch (err) {
       setError(err instanceof ApiError ? err.detail : tr("文档列表读取失败"));
     } finally {
@@ -190,6 +202,66 @@ export function DocsView() {
     }
   };
 
+  const downloadTemplate = async () => {
+    try {
+      const data = await get<{ template?: string }>(`/api/documents/template?lang=${encodeURIComponent(getLocale())}`);
+      const content = String(data?.template ?? "");
+      if (!content) return toast(tr("模板读取失败"), true);
+      const blob = new Blob([content], { type: "text/markdown;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "jinghong-document-template.md";
+      a.click();
+      URL.revokeObjectURL(url);
+    } catch {
+      toast(tr("模板读取失败"), true);
+    }
+  };
+
+  const handleUploadFile = async (file: File | null | undefined) => {
+    if (!file || uploading) return;
+    setUploadError("");
+    const lower = file.name.toLowerCase();
+    if (!lower.endsWith(".md") && !lower.endsWith(".markdown")) {
+      setUploadError(tr("仅支持上传 Markdown 文档（.md / .markdown）"));
+      return;
+    }
+    if (file.size > 512 * 1024) {
+      setUploadError(tr("文档体积超出限制（最大 512 KB）"));
+      return;
+    }
+    setUploading(true);
+    try {
+      const content = await file.text();
+      const res = await post<{ document?: DocEntry; site?: string; site_created?: boolean }>("/api/documents/upload", {
+        filename: file.name,
+        content,
+      });
+      const targetSite = String(res?.site || res?.document?.site || "");
+      const docId = String(res?.document?.id || "");
+      setUploadOpen(false);
+      setUploadError("");
+      if (docId) pendingSelectRef.current = docId;
+      if (targetSite && siteFilter !== targetSite) {
+        setSiteFilter(targetSite);
+      } else {
+        await load();
+        if (docId) setSelectedId(docId);
+      }
+      toast(
+        res?.site_created
+          ? tr("已导入文档并新建站点「{0}」", targetSite)
+          : tr("已导入文档并归入站点「{0}」", targetSite)
+      );
+    } catch (err) {
+      setUploadError(err instanceof ApiError ? err.detail : tr("文档上传解析失败"));
+    } finally {
+      setUploading(false);
+      if (fileInputRef.current) fileInputRef.current.value = "";
+    }
+  };
+
   const download = () => {
     if (!detail) return;
     const blob = new Blob([detail.body_md || ""], { type: "text/markdown;charset=utf-8" });
@@ -256,6 +328,16 @@ export function DocsView() {
             <p className="mt-0.5 text-[11px] text-tx3">{tr("站点研究结果统一为 Markdown，可引用保险库凭据。")}</p>
           </div>
           <span className="flex-1" />
+          <Button
+            size="sm"
+            onClick={() => {
+              setUploadError("");
+              setUploadOpen(true);
+            }}
+          >
+            <Upload size={13} strokeWidth={1.7} />
+            {tr("上传文档")}
+          </Button>
           <Button size="sm" onClick={createFromTemplate}>
             <FilePlus2 size={13} strokeWidth={1.7} />
             {tr("从模板新建")}
@@ -452,6 +534,82 @@ export function DocsView() {
               </label>
             </div>
           )}
+        </Dialog>
+
+        <Dialog
+          open={uploadOpen}
+          onClose={() => (uploading ? undefined : setUploadOpen(false))}
+          title={tr("上传文档")}
+          description={tr("按内置 Markdown 模板格式严格解析；解析通过后自动归入对应站点，不存在则自动新建站点，不符合格式将拒绝入库。")}
+          width={560}
+          footer={
+            <>
+              <Button size="sm" onClick={() => void downloadTemplate()} disabled={uploading}>
+                <Download size={12} strokeWidth={1.7} />
+                {tr("下载内置模板")}
+              </Button>
+              <span className="flex-1" />
+              <Button size="sm" onClick={() => setUploadOpen(false)} disabled={uploading}>
+                {getLocale() === "en" ? "Close" : "关闭"}
+              </Button>
+            </>
+          }
+        >
+          <div className="mt-2 flex flex-col gap-3">
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept=".md,.markdown,text/markdown"
+              className="hidden"
+              onChange={(e) => void handleUploadFile(e.target.files?.[0])}
+            />
+            <button
+              type="button"
+              disabled={uploading}
+              onClick={() => fileInputRef.current?.click()}
+              onDragOver={(e) => {
+                e.preventDefault();
+                setDragOver(true);
+              }}
+              onDragLeave={() => setDragOver(false)}
+              onDrop={(e) => {
+                e.preventDefault();
+                setDragOver(false);
+                void handleUploadFile(e.dataTransfer.files?.[0]);
+              }}
+              className={`flex flex-col items-center justify-center gap-1.5 rounded-[9px] border border-dashed px-4 py-6 text-center transition-colors ${
+                dragOver
+                  ? "border-accent bg-accent/10 text-accent"
+                  : "border-line-strong bg-bg/60 text-tx2 hover:border-accent/60 hover:bg-accent/5"
+              }`}
+            >
+              <Upload size={20} strokeWidth={1.6} className="text-accent" />
+              <span className="text-[12px] font-medium text-tx">
+                {uploading ? tr("正在解析并校验文档…") : tr("点击选择或拖拽 Markdown 文件到此处")}
+              </span>
+              <span className="text-[10.5px] text-tx3">
+                {tr("支持 .md / .markdown（最大 512 KB）")}
+              </span>
+            </button>
+
+            {uploadError && (
+              <div className="flex items-start gap-2 rounded-md border border-danger/35 bg-danger/10 px-3 py-2 text-[11px] leading-relaxed text-danger">
+                <AlertTriangle size={14} strokeWidth={1.8} className="mt-0.5 shrink-0" />
+                <span className="min-w-0 flex-1 break-words">{uploadError}</span>
+              </div>
+            )}
+
+            <div className="rounded-md border border-line bg-panel2/60 px-3 py-2.5 text-[10.5px] leading-relaxed text-tx2">
+              <div className="mb-1 font-medium text-tx">{tr("内置格式要求")}</div>
+              <ul className="ml-4 list-disc space-y-0.5 text-tx3">
+                <li>{tr("包含一级标题（# 文档标题），不能保留默认模板标题")}</li>
+                <li>{tr("包含「## 站点」（或 ## Site）章节并填写有效域名（如 example.com）")}</li>
+                <li>{tr("包含「## 摘要」（或 ## Summary）章节并填写非空摘要")}</li>
+                <li>{tr("至少包含一个非空内置正文章节（## 关键信息 / ## 操作步骤 / ## 风险与备注 / ## 证据）")}</li>
+                <li>{tr("可选「## 标签」「## 置信度」（low / medium / high）；正文禁止包含明文凭据")}</li>
+              </ul>
+            </div>
+          </div>
         </Dialog>
 
         {confirmNode}

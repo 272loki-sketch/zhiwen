@@ -296,6 +296,7 @@ function statusLabel(status: PlanRound["status"]) {
     running: tr("执行中"),
     waiting_for_human: tr("等待人工"),
     completed: tr("已完成"),
+    validation_failed: tr("待核验"),
     stopped: tr("已停止"),
     error: tr("执行中断"),
   }[status];
@@ -305,7 +306,7 @@ function statusPillCls(status: PlanRound["status"]) {
   return cn("shrink-0 rounded-md border border-line px-1.5 py-0.5 text-[10px]", {
     "bg-accent/10 text-accent": status === "running",
     "bg-teal/10 text-teal": status === "completed",
-    "text-amber": status === "waiting_for_human",
+    "text-amber": status === "waiting_for_human" || status === "validation_failed",
     "text-danger": status === "error",
     "text-tx3": status === "idle" || status === "stopped",
   });

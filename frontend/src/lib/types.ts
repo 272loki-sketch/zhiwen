@@ -1,5 +1,5 @@
 export type RunStatus =
-  | "running" | "waiting_for_human" | "completed" | "stopped" | "error" | "idle";
+  | "running" | "waiting_for_human" | "completed" | "validation_failed" | "stopped" | "error" | "idle";
 
 export interface RunMeta {
   id: string;

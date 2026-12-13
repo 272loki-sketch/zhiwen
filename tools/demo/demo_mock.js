@@ -752,12 +752,49 @@
         demo.documents.unshift(doc);
         return jsonResponse({ document: doc }, 201);
       }
-      return jsonResponse({ documents: demo.documents });
+      const siteCounts = {};
+      demo.documents.forEach((d) => {
+        const s = d.site || "";
+        if (!s) return;
+        siteCounts[s] = (siteCounts[s] || 0) + 1;
+      });
+      return jsonResponse({
+        documents: demo.documents,
+        sites: Object.keys(siteCounts).map((site) => ({ site, count: siteCounts[site] })),
+      });
     }
     if (route === "/api/documents/template") {
       return jsonResponse({
-        body_md: "## 站点概览\n\n## 登录链路\n\n## 关键参数\n\n## 可复用结论\n",
+        template:
+          "# 调研档案模板\n\n## 站点\n\n> 目标站点域名，例如 northstar.example\n\n" +
+          "## 摘要\n\n> 一两句话说明核心结论。\n\n## 关键信息\n\n- 账号体系 / 登录方式：\n\n## 置信度\n\nlow | medium | high（当前：medium）\n",
       });
+    }
+    if (route === "/api/documents/upload" && method === "POST") {
+      const text = String(body.content || "").trim();
+      const titleMatch = text.match(/^#\s+(.+)$/m);
+      const siteMatch = text.match(/^##\s+(?:站点|Site)\s*\n+>\s*([^\n]+)/im) || text.match(/^##\s+(?:站点|Site)\s*\n+([^\n#]+)/im);
+      const sumMatch = text.match(/^##\s+(?:摘要|Summary)\s*\n+>\s*([^\n]+)/im) || text.match(/^##\s+(?:摘要|Summary)\s*\n+([^\n#]+)/im);
+      if (!titleMatch || !siteMatch || !sumMatch) {
+        return jsonResponse({ detail: "文档不符合内置格式，已拒绝入库（需包含 # 标题、## 站点、## 摘要 与内置正文章节）。" }, 400);
+      }
+      const site = siteMatch[1].trim().replace(/^https?:\/\//i, "").split("/")[0].toLowerCase();
+      const existed = demo.documents.some((d) => (d.site || "").toLowerCase() === site);
+      const doc = {
+        id: randomId("doc_"),
+        site,
+        title: titleMatch[1].trim(),
+        summary: sumMatch[1].trim(),
+        body_md: text,
+        tags: [],
+        version: 1,
+        confidence: "medium",
+        source_run_id: "",
+        created_at: Date.now() / 1000,
+        updated_at: Date.now() / 1000,
+      };
+      demo.documents.unshift(doc);
+      return jsonResponse({ document: doc, site, site_created: !existed });
     }
     if (seg[1] === "documents" && seg[2]) {
       const id = seg[2];

@@ -27,6 +27,7 @@ from .state_db import HostStateStore, mask_secret, redact_secret_values
 from .failure_guard import RepeatFailureGuard
 from .tool_dag import ToolDagScheduler, ToolNode, build_dag, preview_edges
 from .task_validation import build_validation_report
+from .document_parser import find_archive_secret_hit
 
 SYSTEM_PROMPT = """You are the Core AI Engine of jinghong — an authorized, isolated QA automation, protocol reverse-engineering, sign-up/verification testing, and browser testing workbench operated directly by its owner inside an air-gapped Docker sandbox.
 
@@ -605,11 +606,6 @@ _TITLE_LABEL_PREFIX_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Inline secrets in a proposed document (password=..., api_key: ..., token=...) must never be
-# archived: the proposal is rejected and the agent has to reference a vault record id instead.
-_ARCHIVE_SECRET_SCAN_RE = re.compile(
-    r"(?i)(password|passwd|api[_-]?key|secret|token|cookie)\s*[:=]\s*\S{6,}"
-)
 _VAULT_ENTRY_KINDS = ("account", "api_key", "token", "cookie")
 _DOC_CONFIDENCE_LEVELS = ("low", "medium", "high")
 
@@ -749,6 +745,16 @@ def _patch_unanswered_tool_calls(messages: list[dict[str, Any]], reason: str) ->
 _CHECKPOINT_SECRET_KEY_RE = re.compile(r"(?i)(password|passwd|secret|token|cookie|authorization|api[_-]?key|otp|verification_code)")
 
 
+_TRUNCATED_TOOL_FAIL_RE = re.compile(r'"(?:error|aborted)"\s*:\s*(?:true|"[^"]+")|"ok"\s*:\s*false')
+
+
+def _is_tool_result_ok(result: Any) -> bool:
+    if isinstance(result, dict):
+        if result.get("error") or result.get("ok") is False or result.get("aborted"):
+            return False
+    return True
+
+
 def _successful_tool_call_ids(events: list[dict[str, Any]]) -> set[str]:
     successful: set[str] = set()
     for event in events:
@@ -757,11 +763,20 @@ def _successful_tool_call_ids(events: list[dict[str, Any]]) -> set[str]:
         call_id = str(event.get("tool_call_id") or "")
         if not call_id:
             continue
-        try:
-            result = json.loads(str(event.get("result_preview") or "{}"))
-        except (TypeError, ValueError):
+        if "ok" in event:
+            if event.get("ok") is True:
+                successful.add(call_id)
             continue
-        if isinstance(result, dict) and (result.get("error") or result.get("ok") is False or result.get("aborted")):
+        raw_preview = str(event.get("result_preview") or "").strip()
+        try:
+            result = json.loads(raw_preview or "{}")
+        except (TypeError, ValueError):
+            # Legacy >1200-char truncated preview: avoid dropping valid long tool outputs
+            # unless the prefix clearly reports an error/abort/ok:false marker.
+            if raw_preview and not _TRUNCATED_TOOL_FAIL_RE.search(raw_preview[:400]):
+                successful.add(call_id)
+            continue
+        if not _is_tool_result_ok(result):
             continue
         successful.add(call_id)
     return successful
@@ -1357,14 +1372,14 @@ class AgentOrchestrator:
             run = self.active_runs[clean_run_id]
             if run.task and not run.task.done():
                 raise RuntimeError("该会话正在执行中，请等待当前步骤完成或先点击停止。")
-            should_resume_checkpoint = run.status in ("stopped", "error")
+            should_resume_checkpoint = run.status in ("stopped", "error", "validation_failed")
             run.provider_id = provider["id"]
             run.stop_requested = False
             run.stop_emitted = False
             run.status = "running"
         else:
             saved = self.store.get_agent_run(clean_run_id) if clean_run_id else None
-            should_resume_checkpoint = bool(saved and saved.get("status") in ("stopped", "error"))
+            should_resume_checkpoint = bool(saved and saved.get("status") in ("stopped", "error", "validation_failed"))
             rid = clean_run_id or f"run_{uuid.uuid4().hex[:10]}"
             is_new_run = saved is None
             initial_title = saved["title"] if saved else build_default_run_title(prompt)
@@ -1413,6 +1428,7 @@ class AgentOrchestrator:
         run.validation_attempted = False
         run.validation_passed = False
         run.tools_executed = False
+        run.truncation_retried = False
         self._record_event(run, "user_message", {"content": prompt})
         effective_max_steps = max(0, int(max_steps or 0))
         run.task = asyncio.create_task(self._agent_loop(run, max_steps=effective_max_steps))
@@ -2034,14 +2050,14 @@ class AgentOrchestrator:
                         )
                         self._record_event(run, "status_change", {"status": "stopped"})
                         return
-                    run.status = "error" if run.validation_attempted and not run.validation_passed else "completed"
+                    run.status = "validation_failed" if run.validation_attempted and not run.validation_passed else "completed"
                     self._record_event(
                         run,
                         "task_completion",
                         {
                             "status": run.status,
                             "validation": "passed" if run.validation_passed else "failed" if run.validation_attempted else "not_run",
-                            "note": "验收检查已通过。" if run.validation_passed else "验收未通过，不能将任务标记为完成。" if run.validation_attempted else "执行已结束，但本次未记录证据化验收；请人工核对结果。",
+                            "note": "验收检查已通过。" if run.validation_passed else "验收未通过，请核对结果（或输入「继续」补全校验）。" if run.validation_attempted else "执行已结束，但本次未记录证据化验收；请人工核对结果。",
                         },
                     )
                     # Ending on plain text is legitimate, but it is also how a run stops
@@ -2053,8 +2069,8 @@ class AgentOrchestrator:
                         {
                             "status": run.status,
                             "note": (
-                                "验收未通过，不能将任务标记为完成。"
-                                if run.status == "error"
+                                "验收未通过，请核对结果（或输入「继续」补全校验）。"
+                                if run.status == "validation_failed"
                                 else "模型以文字回复结束了本轮；若目标尚未达成，输入「继续」即可从当前进度续跑。"
                             ),
                         },
@@ -2091,6 +2107,7 @@ class AgentOrchestrator:
                                 "tool": tc_obj.name,
                                 "duration_ms": 0,
                                 "result_preview": json.dumps(verdict, ensure_ascii=False)[:1200],
+                                "ok": False,
                                 "skipped": True,
                                 "repeat_failure": True,
                             },
@@ -2167,6 +2184,7 @@ class AgentOrchestrator:
                     if redaction_pairs:
                         ser = redact_secret_values(ser, redaction_pairs)
                     preview = ser
+                    tool_ok = _is_tool_result_ok(t_res)
                     self._record_event(
                         run,
                         "tool_end",
@@ -2175,6 +2193,7 @@ class AgentOrchestrator:
                             "tool_call_id": tc_obj.id,
                             "tool": tc_obj.name,
                             "duration_ms": dur_ms,
+                            "ok": tool_ok,
                             "result_preview": preview[:1200],
                         },
                     )
@@ -2241,6 +2260,7 @@ class AgentOrchestrator:
                                 "tool": call.name,
                                 "duration_ms": 0,
                                 "result_preview": serialized[:1200],
+                                "ok": False,
                                 "skipped": True,
                             },
                         )
@@ -2284,7 +2304,7 @@ class AgentOrchestrator:
                     )
 
             if run.status == "running" and max_steps > 0:
-                run.status = "error" if run.validation_attempted and not run.validation_passed else "completed"
+                run.status = "validation_failed" if run.validation_attempted and not run.validation_passed else "completed"
                 self._record_event(
                     run,
                     "task_completion",
@@ -2327,7 +2347,7 @@ class AgentOrchestrator:
             # turn. Releasing the slot then would let a new run reuse the same egress IP
             # while those browsers are still alive, corrupting IP-bound state such as
             # `cf_clearance`. Only release once the run truly holds no live browser.
-            if run.status in ("completed", "stopped", "error") and not run.browser_slots:
+            if run.status in ("completed", "stopped", "error", "validation_failed") and not run.browser_slots:
                 self._release_run_slots(run.run_id)
 
     async def _pause_for_human(self, run: ActiveRunState, reason: str) -> dict[str, Any]:
@@ -3020,13 +3040,13 @@ class AgentOrchestrator:
                 return {"error": "site、title 不能为空。"}
             if not body_md.strip():
                 return {"error": "body_md 不能为空；长文档请用 sandbox_fs 写入文件后分块提交。"}
-            scan_hit = _ARCHIVE_SECRET_SCAN_RE.search("\n".join((title, summary, body_md)))
+            scan_hit = find_archive_secret_hit("\n".join((title, summary, body_md)))
             if scan_hit:
                 return {
                     "ok": False,
                     "error": (
-                        f"敏感扫描命中（{scan_hit.group(1)} 后跟赋值），文档不能包含明文凭据。"
-                        "请删除该片段并改为引用保险库记录 ID（形如 cred_xxx），"
+                        f"敏感扫描命中（{scan_hit[0]} 后跟明文赋值），文档不能包含明文凭据。"
+                        "请删除该片段并改为占位符（如 <密码> / $ENV_VAR）或保险库记录 ID（形如 vault_xxx / cred_xxx），"
                         "或用 vault_propose_credential 先提交待审核。"
                     ),
                     "error_kind": "secret_detected",
@@ -3271,6 +3291,11 @@ class AgentOrchestrator:
                 args.get("checks"),
                 successful_tool_call_ids=_successful_tool_call_ids(run.events),
             )
+            if not report.get("ok"):
+                report["hint"] = (
+                    "部分检查项未通过校验；如任务已实际完成，请补充本次运行中真实成功工具调用的 "
+                    "evidence_tool_call_id 后重新调用 task_validate，否则请先补齐未完成项。"
+                )
             run.validation_attempted = True
             run.validation_passed = bool(report.get("ok"))
             self._record_event(run, "task_validation", {"report": report})
