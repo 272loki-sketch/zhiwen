@@ -75,7 +75,16 @@ def _missing_web_assets(dest_root: Path) -> list[str]:
 _ALLOWED_EXTRACT_PREFIXES = ("host/", "web/", "gateway/", "sandbox/", "docker/")
 _ALLOWED_EXTRACT_EXACT = {"VERSION", "compose.yaml", "CHANGELOG.md"}
 
-_SEMVER_RE = re.compile(r"^v?(\d+)(?:\.(\d+))?(?:\.(\d+))?(.*)$")
+_SEMVER_RE = re.compile(r"^v?(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:[-._](.+))?$", re.IGNORECASE)
+_PRERELEASE_CHANNEL_ORDER = {
+    "dev": 0,
+    "alpha": 1,
+    "a": 1,
+    "beta": 2,
+    "b": 2,
+    "rc": 3,
+    "pre": 3,
+}
 
 
 def read_app_version(project_root: Path | None = None) -> str:
@@ -88,28 +97,42 @@ def read_app_version(project_root: Path | None = None) -> str:
     return DEFAULT_VERSION
 
 
-def _parse_semver(ver: str) -> tuple[int, int, int, int, str]:
+def _parse_prerelease(raw: str) -> tuple[tuple[int, int, str], ...]:
+    """Parse prerelease tags into numerically comparable tokens (e.g. beta.9 < beta.10 < beta.100)."""
+    cleaned = (raw or "").split("+", 1)[0].strip()
+    if not cleaned:
+        return ()
+    tokens: list[tuple[int, int, str]] = []
+    for part in re.findall(r"\d+|[a-zA-Z]+", cleaned):
+        if part.isdigit():
+            tokens.append((0, int(part), ""))
+        else:
+            low = part.lower()
+            if low in _PRERELEASE_CHANNEL_ORDER:
+                tokens.append((1, _PRERELEASE_CHANNEL_ORDER[low], low))
+            else:
+                tokens.append((2, 0, low))
+    return tuple(tokens)
+
+
+def _parse_semver(ver: str) -> tuple[int, int, int, int, tuple[tuple[int, int, str], ...]]:
     """Return sortable tuple; final release (1) sorts higher than prerelease (0) of same base."""
-    s = (ver or "").strip()
+    s = (ver or "").strip().split("+", 1)[0].strip()
     m = _SEMVER_RE.match(s)
     if not m:
-        return (0, 0, 0, 0, s)
+        return (0, 0, 0, 0, ((2, 0, s.lower()),) if s else ())
     major = int(m.group(1) or 0)
     minor = int(m.group(2) or 0)
     patch = int(m.group(3) or 0)
-    suffix = (m.group(4) or "").strip()
-    is_final = 0 if suffix else 1
-    return (major, minor, patch, is_final, suffix)
+    pre = _parse_prerelease(m.group(4) or "")
+    is_final = 0 if pre else 1
+    return (major, minor, patch, is_final, pre)
 
 
 def is_newer_version(latest: str, current: str) -> bool:
     if not latest or not current:
         return False
-    a = _parse_semver(latest)
-    b = _parse_semver(current)
-    if a[:4] != b[:4]:
-        return a[:4] > b[:4]
-    return a[4] != b[4] and a[4] > b[4]
+    return _parse_semver(latest) > _parse_semver(current)
 
 
 def is_docker_config_path(rel_path: str) -> bool:

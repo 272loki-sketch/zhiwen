@@ -64,19 +64,33 @@ export function FolderGroup({
           <span title={folder?.name} className={cn("truncate text-[11px] font-medium", highlighted ? "text-tx" : "text-tx2")}>
             {folder?.name ?? tr("未分组")}
           </span>
-          <span className="ml-auto pr-1 font-mono text-[9.5px] tabular-nums text-tx3">{runs.length}</span>
+          {onCreateTask && (
+            <span className="ml-auto hidden pr-0.5 font-mono text-[10px] tabular-nums text-tx3 pointer-coarse:inline">
+              {runs.length}
+            </span>
+          )}
         </button>
-        {onCreateTask && (
-          <button
-            type="button"
-            onClick={onCreateTask}
-            aria-label={tr("新建任务（{0}）", folder?.name ?? tr("未分组"))}
-            title={tr("新建任务")}
-            className="grid size-7 flex-none place-items-center rounded-md text-tx3 hover:bg-accent/13 hover:text-tx focus-visible:opacity-100 pointer-fine:opacity-0 pointer-fine:group-hover/folder:opacity-100"
+        <div className="relative flex size-7 flex-none items-center justify-center">
+          <span
+            className={cn(
+              "font-mono text-[10px] tabular-nums text-tx3 transition-opacity",
+              onCreateTask && "pointer-coarse:hidden pointer-fine:group-hover/folder:opacity-0 pointer-fine:group-focus-within/folder:opacity-0"
+            )}
           >
-            <Plus size={13} strokeWidth={1.7} />
-          </button>
-        )}
+            {runs.length}
+          </span>
+          {onCreateTask && (
+            <button
+              type="button"
+              onClick={onCreateTask}
+              aria-label={tr("新建任务（{0}）", folder?.name ?? tr("未分组"))}
+              title={tr("新建任务")}
+              className="absolute inset-0 grid place-items-center rounded-md text-tx3 transition-opacity hover:bg-accent/13 hover:text-tx focus-visible:opacity-100 pointer-fine:opacity-0 pointer-fine:group-hover/folder:opacity-100 pointer-fine:group-focus-within/folder:opacity-100"
+            >
+              <Plus size={13} strokeWidth={1.7} />
+            </button>
+          )}
+        </div>
       </div>
       {!collapsed && (
         <div className={cn("mt-0.5 ml-3 flex flex-col gap-px border-l pl-2", highlighted ? "border-accent/40" : "border-line-strong")}>
