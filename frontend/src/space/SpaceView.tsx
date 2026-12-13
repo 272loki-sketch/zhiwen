@@ -1,6 +1,8 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { tr } from "@/i18n";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ChevronLeft,
+  Copy,
   Download,
   Eraser,
   File as FileIcon,
@@ -11,7 +13,8 @@ import {
 import { Button, EmptyState, IconButton, Input, Panel, Segment } from "@/components/ui/primitives";
 import { useConfirm } from "@/components/ui/Dialog";
 import { toast } from "@/stores/toast";
-import { fmtBytes, fmtDay, fmtTime } from "@/lib/format";
+import { copyText, fmtBytes, fmtDay, fmtTime } from "@/lib/format";
+import { Markdown } from "@/chat/markdown";
 import {
   cleanup,
   downloadFile,
@@ -49,6 +52,7 @@ function saveBlob(blob: Blob, name: string) {
 }
 
 function PreviewBody({ file }: { file: FsContent }) {
+  const [raw, setRaw] = useState(false);
   if (file.kind === "image" && file.data_url) {
     return (
       <div className="grid place-items-center p-3">
@@ -56,10 +60,22 @@ function PreviewBody({ file }: { file: FsContent }) {
       </div>
     );
   }
+  const markdown = /\.(md|markdown)$/i.test(file.name || file.ext);
   return (
-    <pre className="max-h-[360px] overflow-auto p-2.5 font-mono text-[10.5px] leading-[1.65] whitespace-pre-wrap text-tx2">
-      {file.content || "（空文件）"}
-    </pre>
+    <>
+      {markdown && (
+        <div className="flex justify-end border-b border-line px-2 py-1">
+          <Button size="sm" onClick={() => setRaw(!raw)}>{raw ? tr("渲染预览") : tr("查看原文")}</Button>
+        </div>
+      )}
+      {markdown && !raw ? (
+        <div className="max-h-[60dvh] overflow-auto p-3"><Markdown text={file.content || tr("（空文件）")} localPreview /></div>
+      ) : (
+        <pre className="max-h-[60dvh] overflow-auto whitespace-pre-wrap break-all p-2.5 font-mono text-[10.5px] leading-[1.65] text-tx2">
+          {file.content || tr("（空文件）")}
+        </pre>
+      )}
+    </>
   );
 }
 
@@ -72,25 +88,32 @@ export function SpaceView() {
   const [error, setError] = useState("");
   const [filter, setFilter] = useState("");
   const [cleanScope, setCleanScope] = useState<CleanScope>("tmp");
+  const requestId = useRef(0);
   const { confirm, confirmNode } = useConfirm();
 
   const open = useCallback(async (target: string) => {
+    const request = ++requestId.current;
+    setSelected(null);
+    setFile(null);
     setLoading(true);
     setError("");
     try {
       const data = await listDir(target);
+      if (request !== requestId.current) return;
       setListing(data);
       setPath(data.is_dir ? data.path : target);
       if (!data.is_dir) {
         const content = await readFile(target);
+        if (request !== requestId.current) return;
         setSelected(data.entries[0] ?? null);
         setFile(content);
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : "目录读取失败");
+      if (request !== requestId.current) return;
+      setError(err instanceof Error ? err.message : tr("目录读取失败"));
       setListing(null);
     } finally {
-      setLoading(false);
+      if (request === requestId.current) setLoading(false);
     }
   }, []);
 
@@ -105,16 +128,21 @@ export function SpaceView() {
   }, [listing, filter]);
 
   async function activate(entry: FsEntry) {
-    setSelected(entry);
     if (entry.is_dir) {
-      setFile(null);
       await open(entry.path);
       return;
     }
+    const request = ++requestId.current;
+    setSelected(entry);
+    setFile(null);
+    setLoading(false);
     try {
-      setFile(await readFile(entry.path));
+      const content = await readFile(entry.path);
+      if (request === requestId.current) setFile(content);
     } catch (err) {
-      toast(err instanceof Error ? err.message : "文件读取失败", true);
+      if (request !== requestId.current) return;
+      setSelected(null);
+      toast(err instanceof Error ? err.message : tr("文件读取失败"), true);
     }
   }
 
@@ -122,46 +150,46 @@ export function SpaceView() {
     try {
       saveBlob(await downloadFile(entry.path), entry.name);
     } catch (err) {
-      toast(err instanceof Error ? err.message : "下载失败", true);
+      toast(err instanceof Error ? err.message : tr("下载失败"), true);
     }
   }
 
   async function remove(entry: FsEntry) {
     const ok = await confirm({
-      title: `删除「${entry.name}」？`,
-      text: entry.is_dir ? "目录会连同内部所有文件一并删除，无法撤销。" : "文件将被永久删除，无法撤销。",
-      okText: "删除",
+      title: tr("删除「{0}」？", entry.name),
+      text: entry.is_dir ? tr("目录会连同内部所有文件一并删除，无法撤销。") : tr("文件将被永久删除，无法撤销。"),
+      okText: tr("删除"),
       tone: "danger",
     });
     if (!ok) return;
     try {
       await removePath(entry.path);
-      toast("已删除");
+      toast(tr("已删除"));
       if (selected?.path === entry.path) {
         setSelected(null);
         setFile(null);
       }
       await open(listing?.path ?? ROOTS[0].path);
     } catch (err) {
-      toast(err instanceof Error ? err.message : "删除失败", true);
+      toast(err instanceof Error ? err.message : tr("删除失败"), true);
     }
   }
 
   async function runCleanup() {
-    const label = cleanScope === "both" ? "tmp 与 workspace" : cleanScope;
+    const label = cleanScope === "both" ? tr("tmp 与 workspace") : cleanScope;
     const ok = await confirm({
-      title: `清理 ${label}？`,
-      text: "清理会删除目录内的临时文件；有任务正在运行或等待人工处理时后端会拒绝执行。",
-      okText: "开始清理",
+      title: tr("清理 {0}？", label),
+      text: tr("清理会删除目录内的临时文件；有任务正在运行或等待人工处理时后端会拒绝执行。"),
+      okText: tr("开始清理"),
       tone: "danger",
     });
     if (!ok) return;
     try {
       const res = await cleanup(cleanScope);
-      toast(`已清理 ${res.removed} 项`);
+      toast(tr("已清理 {0} 项", res.removed));
       await open(listing?.path ?? ROOTS[0].path);
     } catch (err) {
-      toast(err instanceof Error ? err.message : "清理失败", true);
+      toast(err instanceof Error ? err.message : tr("清理失败"), true);
     }
   }
 
@@ -170,12 +198,12 @@ export function SpaceView() {
 
   return (
     <div className="min-h-0 flex-1 overflow-auto">
-      <div className="mx-auto flex w-full max-w-[1180px] flex-col gap-3 px-5 py-4">
-        <header className="flex flex-wrap items-end gap-3">
+      <div className="mx-auto grid w-full max-w-[1180px] grid-cols-1 gap-3 px-5 py-4 lg:grid-cols-[minmax(0,1.15fr)_minmax(320px,.85fr)] lg:items-start">
+        <header className="col-span-full flex flex-wrap items-end gap-3">
           <div>
-            <h2 className="text-[17px] font-semibold tracking-tight">工作空间</h2>
+            <h2 className="text-[17px] font-semibold tracking-tight">{tr("工作空间")}</h2>
             <p className="mt-0.5 text-[11px] text-tx3">
-              沙盒目录只读预览与清理；删除操作会连同子目录一起移除。
+              {tr("沙盒目录只读预览与清理；删除操作会连同子目录一起移除。")}
             </p>
           </div>
           <span className="flex-1" />
@@ -185,20 +213,20 @@ export function SpaceView() {
             options={[
               { value: "tmp", label: "tmp" },
               { value: "workspace", label: "workspace" },
-              { value: "both", label: "全部" },
+              { value: "both", label: tr("全部") },
             ]}
           />
           <Button size="sm" onClick={() => void runCleanup()}>
             <Eraser size={13} strokeWidth={1.7} />
-            清理临时文件
+            {tr("清理临时文件")}
           </Button>
           <Button size="sm" onClick={() => void open(listing?.path ?? path)} disabled={loading}>
             <RefreshCw size={13} strokeWidth={1.7} className={loading ? "animate-spin" : undefined} />
-            刷新
+            {tr("刷新")}
           </Button>
         </header>
 
-        <div className="flex flex-wrap items-center gap-1.5 text-[10.5px] text-tx3">
+        <div className="col-span-full flex flex-wrap items-center gap-1.5 text-[10.5px] text-tx3 [overflow-wrap:anywhere]">
           {ROOTS.map((root) => (
             <Button
               key={root.path}
@@ -235,43 +263,43 @@ export function SpaceView() {
         </div>
 
         {error && (
-          <p role="alert" className="rounded-md border border-danger/25 bg-danger/10 px-2.5 py-2 text-[11px] text-danger">
+          <p role="alert" className="col-span-full rounded-md border border-danger/25 bg-danger/10 px-2.5 py-2 text-[11px] text-danger">
             {error}
           </p>
         )}
 
-        <div className="flex items-center gap-2">
+        <div className="col-span-full flex flex-wrap items-center gap-2">
           {parent && (
             <Button size="sm" onClick={() => void open(parent)}>
               <ChevronLeft size={13} strokeWidth={1.7} />
-              上一级
+              {tr("上一级")}
             </Button>
           )}
           <Input
             value={filter}
             onChange={(e) => setFilter(e.target.value)}
-            placeholder="过滤当前目录…"
+            placeholder={tr("过滤当前目录…")}
             className="max-w-[240px]"
-            aria-label="过滤当前目录"
+            aria-label={tr("过滤当前目录")}
           />
-          <span className="text-[10px] text-tx3">{entries.length} 项</span>
+          <span className="text-[10px] text-tx3">{tr("{0} 项", entries.length)}</span>
         </div>
 
-        <div className="overflow-auto rounded-[9px] border border-line bg-panel">
-          <table className="w-full table-fixed border-collapse text-left">
+        <div className="min-w-0 overflow-auto rounded-[9px] border border-line bg-panel lg:max-h-[66dvh]">
+          <table className="w-full min-w-[460px] table-fixed border-collapse text-left">
             <thead>
               <tr>
-                <th className="h-8 w-[54%] border-b border-line bg-accent/5 px-3 text-[9.5px] font-semibold tracking-wide text-tx3">
-                  名称
+                <th className="h-8 border-b border-line bg-accent/5 px-3 text-[9.5px] font-semibold tracking-wide text-tx3">
+                  {tr("名称")}
                 </th>
-                <th className="h-8 w-[14%] border-b border-line bg-accent/5 px-3 text-[9.5px] font-semibold tracking-wide text-tx3">
-                  大小
+                <th className="h-8 w-[88px] border-b border-line bg-accent/5 px-3 text-[9.5px] font-semibold tracking-wide text-tx3">
+                  {tr("大小")}
                 </th>
-                <th className="h-8 w-[20%] border-b border-line bg-accent/5 px-3 text-[9.5px] font-semibold tracking-wide text-tx3">
-                  修改时间
+                <th className="h-8 w-[115px] border-b border-line bg-accent/5 px-3 text-[9.5px] font-semibold tracking-wide text-tx3">
+                  {tr("修改时间")}
                 </th>
-                <th className="h-8 w-[12%] border-b border-line bg-accent/5 px-3 text-[9.5px] font-semibold tracking-wide text-tx3">
-                  操作
+                <th className="h-8 w-[110px] border-b border-line bg-accent/5 px-3 text-right text-[9.5px] font-semibold tracking-wide text-tx3">
+                  {tr("操作")}
                 </th>
               </tr>
             </thead>
@@ -297,7 +325,7 @@ export function SpaceView() {
                     </span>
                   </td>
                   <td className="px-3 py-2 font-mono text-[10px] text-tx3">
-                    {entry.is_dir ? "—" : fmtBytes(entry.size)}
+                    {fmtBytes(entry.size)}
                   </td>
                   <td className="px-3 py-2 font-mono text-[10px] text-tx3">
                     {fmtDay(entry.mtime)} {fmtTime(entry.mtime)}
@@ -305,17 +333,22 @@ export function SpaceView() {
                   <td className="px-3 py-2">
                     <div className="flex justify-end gap-0.5" onClick={(e) => e.stopPropagation()}>
                       {!entry.is_dir && (
-                        <IconButton label={`下载 ${entry.name}`} onClick={() => void download(entry)}>
+                        <IconButton label={tr("下载 {0}", entry.name)} onClick={() => void download(entry)}>
                           <Download size={13} strokeWidth={1.7} />
                         </IconButton>
                       )}
-                      <IconButton
-                        label={`删除 ${entry.name}`}
-                        onClick={() => void remove(entry)}
-                        className="hover:bg-danger/12 hover:text-danger"
-                      >
-                        <Trash2 size={13} strokeWidth={1.7} />
+                      <IconButton label={tr("复制工作区路径 {0}", entry.name)} onClick={() => void copyText(entry.path).then((ok) => toast(ok ? tr("已复制路径") : tr("复制失败"), !ok))}>
+                        <Copy size={13} strokeWidth={1.7} />
                       </IconButton>
+                      {!(["/sandbox", "/sandbox/workspace", "/sandbox/tmp", "/sandbox/artifacts"].includes(listing?.path ?? "") && entry.is_dir && entry.path === `/sandbox/${entry.name}`) && (
+                        <IconButton
+                          label={tr("删除 {0}", entry.name)}
+                          onClick={() => void remove(entry)}
+                          className="hover:bg-danger/12 hover:text-danger"
+                        >
+                          <Trash2 size={13} strokeWidth={1.7} />
+                        </IconButton>
+                      )}
                     </div>
                   </td>
                 </tr>
@@ -324,11 +357,11 @@ export function SpaceView() {
                 <tr>
                   <td colSpan={4}>
                     {loading ? (
-                      <div className="py-8 text-center text-[11px] text-tx3">正在读取目录…</div>
+                      <div className="py-8 text-center text-[11px] text-tx3">{tr("正在读取目录…")}</div>
                     ) : (
                       <EmptyState
-                        title={filter ? "没有匹配的文件" : "目录为空"}
-                        desc={filter ? "试试清空过滤条件。" : "任务运行时会在 workspace / artifacts / tmp 下产生文件。"}
+                        title={filter ? tr("没有匹配的文件") : tr("目录为空")}
+                        desc={filter ? tr("试试清空过滤条件。") : tr("任务运行时会在 workspace / artifacts / tmp 下产生文件。")}
                       />
                     )}
                   </td>
@@ -339,23 +372,24 @@ export function SpaceView() {
         </div>
 
         <Panel
-          title="文件预览"
-          extra={selected ? `${selected.name}${file ? ` · ${file.kind}` : " · 目录"}` : "选择左侧文件"}
+          title={tr("文件预览")}
+          extra={selected?.name}
           bodyClassName="p-0"
+          className="min-w-0"
         >
-          {selected?.is_dir ? (
-            <div className="px-3 py-4 text-[11px] text-tx3">目录不支持预览，点击左侧条目进入。</div>
-          ) : file ? (
+          {file ? (
             <>
               {file.truncated && (
                 <div className="border-b border-line bg-amber/8 px-2.5 py-1.5 text-[10px] text-amber">
-                  文件较大，仅显示前 {fmtBytes(file.content.length)} 内容。
+                  {tr("文件较大，仅显示前 {0} 内容。", fmtBytes(file.content.length))}
                 </div>
               )}
-              <PreviewBody file={file} />
+              <PreviewBody key={file.path} file={file} />
             </>
           ) : (
-            <div className="px-3 py-4 text-[11px] text-tx3">选择任意文本、JSON、HAR 或图片文件查看内容。</div>
+            <div className="px-3 py-4 text-[11px] text-tx3">
+              {selected ? tr("正在读取文件…") : <>{tr("选择")}<span className="hidden lg:inline">{tr("左侧")}</span><span className="lg:hidden">{tr("上方")}</span>{tr("文件查看内容。")}</>}
+            </div>
           )}
         </Panel>
       </div>

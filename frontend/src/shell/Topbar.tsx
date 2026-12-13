@@ -1,24 +1,15 @@
-import { useEffect, useMemo, useState } from "react";
-import { MonitorPlay, PanelRight, Square, Terminal, Columns2, Command, PanelLeftOpen } from "lucide-react";
+import { tr } from "@/i18n";
+import { views } from "./navigation";
+import { useEffect, useMemo } from "react";
+import { MonitorPlay, PanelRight, Columns2, Command, PanelLeftOpen, Folder } from "lucide-react";
 import { useUi, MAX_PANES } from "@/stores/ui";
 import { useRuns } from "@/stores/runs";
 import { useRunSlice } from "@/stores/events";
-import { post } from "@/lib/api";
-import { fmtDuration } from "@/lib/format";
+import { RunElapsed } from "@/chat/RunElapsed";
 import { toast } from "@/stores/toast";
 import { Pill } from "@/components/ui/primitives";
-import { useConfirm } from "@/components/ui/Dialog";
-
-const VIEW_LABEL: Record<string, string> = {
-  home: "首页",
-  chat: "工作台",
-  space: "工作空间",
-  vault: "保险库",
-  docs: "文档管理",
-  review: "待审核",
-  mail: "邮箱管理",
-  settings: "系统设置",
-};
+import { useMediaQuery } from "./useHotkeysBridge";
+import { useChatProviders } from "@/stores/chatProviders";
 
 const BROWSER_TOOLS = new Set([
   "browser_open_session",
@@ -34,53 +25,58 @@ const BROWSER_TOOLS = new Set([
 ]);
 
 const PULSE: Record<string, { cls: string; label: string; animate: boolean }> = {
-  running: { cls: "bg-accent/12 text-accent border-accent/24", label: "协议执行中", animate: true },
-  browser: { cls: "bg-teal/12 text-teal border-teal/24", label: "浏览器接管", animate: true },
-  waiting_for_human: { cls: "bg-amber/13 text-amber border-amber/30", label: "等待人工", animate: true },
-  completed: { cls: "bg-teal/12 text-teal border-teal/20", label: "已完成", animate: false },
-  stopped: { cls: "bg-accent/6 text-tx3 border-line", label: "已停止", animate: false },
-  error: { cls: "bg-danger/12 text-danger border-danger/26", label: "执行失败", animate: false },
-  idle: { cls: "bg-accent/5 text-tx3 border-line", label: "待命", animate: false },
+  running: { cls: "bg-accent/12 text-accent border-accent/24", get label() { return tr("执行中"); }, animate: true },
+  browser: { cls: "bg-teal/12 text-teal border-teal/24", get label() { return tr("浏览器接管"); }, animate: true },
+  waiting_for_human: { cls: "bg-amber/13 text-amber border-amber/30", get label() { return tr("等待人工"); }, animate: true },
+  completed: { cls: "bg-teal/12 text-teal border-teal/20", get label() { return tr("已完成"); }, animate: false },
+  stopped: { cls: "bg-accent/6 text-tx3 border-line", get label() { return tr("已停止"); }, animate: false },
+  error: { cls: "bg-danger/12 text-danger border-danger/26", get label() { return tr("执行中断"); }, animate: false },
+  idle: { cls: "bg-accent/5 text-tx3 border-line", get label() { return tr("待命"); }, animate: false },
 };
 
 export function Topbar() {
   const view = useUi((s) => s.view);
+  const viewLabel = views[view].label();
   const activeRunId = useUi((s) => s.activeRunId);
-  const paneRunIds = useUi((s) => s.paneRunIds);
+  const draftFolderId = useUi((s) => s.draftFolderId);
+  const panes = useUi((s) => s.panes);
   const addPane = useUi((s) => s.addPane);
   const setStageOpen = useUi((s) => s.setStageOpen);
   const stageOpen = useUi((s) => s.stageOpen);
   const toggleInspector = useUi((s) => s.toggleInspector);
-  const inspectorOpen = useUi((s) => s.inspectorOpen);
+  const compact = useMediaQuery("(max-width: 1180px)");
+  const inspectorOpen = useUi((state) => compact ? state.mobileInspectorOpen : state.inspectorOpen && !state.stageOpen);
   const sidebarOpen = useUi((s) => s.sidebarOpen);
   const toggleSidebar = useUi((s) => s.toggleSidebar);
+  const setMobileSidebarOpen = useUi((s) => s.setMobileSidebarOpen);
+  const setMobileInspectorOpen = useUi((s) => s.setMobileInspectorOpen);
   const setPaletteOpen = useUi((s) => s.setPaletteOpen);
   const runs = useRuns((s) => s.runs);
   const slice = useRunSlice(activeRunId);
-  const { confirm, confirmNode } = useConfirm();
-  const [now, setNow] = useState(() => Date.now());
+  const persistedToolCount = slice?.toolCallsCount ?? 0;
 
   const isChat = view === "chat";
+  const narrow = useMediaQuery("(max-width: 980px)");
   const running = ["running", "waiting_for_human"].includes(String(slice?.status ?? ""));
 
-  useEffect(() => {
-    if (!running) return;
-    const id = window.setInterval(() => setNow(Date.now()), 1000);
-    return () => window.clearInterval(id);
-  }, [running]);
-
   const run = useMemo(() => runs.find((r) => r.id === activeRunId), [runs, activeRunId]);
+  const folderId = activeRunId ? run?.folder_id : draftFolderId;
+  const folderName = useRuns((state) => state.folders.find((folder) => folder.id === folderId)?.name);
+
+  useEffect(() => {
+    if (isChat) void useChatProviders.getState().load();
+  }, [isChat]);
 
   useEffect(() => {
     if (!isChat) {
-      document.title = `${VIEW_LABEL[view] ?? view} · jinghong`;
+      document.title = `${viewLabel} · jinghong`;
       return;
     }
     const title = run?.title?.trim();
     document.title = title && title !== "新任务" ? `${title} · jinghong` : "jinghong";
-  }, [isChat, view, run?.title]);
+  }, [isChat, viewLabel, run?.title]);
   const turns = slice?.turns ?? [];
-  const tools = turns.reduce((n, t) => n + t.tools.length, 0);
+  const tools = persistedToolCount || turns.reduce((n, t) => n + t.tools.length, 0);
 
   const phase = useMemo(() => {
     const status = String(slice?.status ?? (activeRunId ? "running" : "idle"));
@@ -92,41 +88,33 @@ export function Topbar() {
 
   const pulse = PULSE[phase] ?? PULSE.idle;
 
-  const startedAt = turns[0]?.ts ? turns[0].ts * 1000 : 0;
-  const elapsed = startedAt && running ? Math.max(0, (now - startedAt) / 1000) : 0;
-
-  const stop = async () => {
-    if (!activeRunId) return;
-    const ok = await confirm({
-      title: "停止当前任务？",
-      text: "已产生的记录会保留，可稍后通过会话恢复。",
-      okText: "停止任务",
-    });
-    if (!ok) return;
-    try {
-      await post(`/api/agent/runs/${encodeURIComponent(activeRunId)}/stop`);
-      toast("已请求停止");
-    } catch (err) {
-      toast(err instanceof Error ? err.message : "停止失败", true);
-    }
-  };
-
   const newPane = () => {
-    if (paneRunIds.length + 1 >= MAX_PANES) {
-      toast(`最多 ${MAX_PANES} 个分窗`, true);
+    if (panes.length + 1 >= MAX_PANES) {
+      toast(tr("最多 {0} 个分窗", MAX_PANES), true);
       return;
     }
-    addPane(activeRunId);
+    addPane();
   };
 
   return (
     <>
-      <header className="flex h-12 flex-none items-center gap-2.5 border-b border-line bg-panel/80 px-3.5 backdrop-blur-md">
-        {isChat && !sidebarOpen && (
+      <header className="flex min-h-12 flex-none flex-wrap items-center gap-2 border-b border-line bg-panel/80 px-3.5 py-1.5 backdrop-blur-md max-[480px]:gap-1.5 max-[480px]:px-2">
+        {isChat && narrow && (
           <button
             type="button"
-            aria-label="展开会话列表 ⌘B"
-            title="展开会话列表 ⌘B"
+            aria-label={tr("打开会话列表")}
+            title={tr("打开会话列表")}
+            onClick={() => setMobileSidebarOpen(true)}
+            className="grid h-[30px] w-[30px] flex-none place-items-center rounded-md text-tx3 hover:bg-accent/10 hover:text-tx"
+          >
+            <PanelLeftOpen size={16} strokeWidth={1.7} />
+          </button>
+        )}
+        {isChat && !narrow && !sidebarOpen && !stageOpen && (
+          <button
+            type="button"
+            aria-label={tr("展开会话列表 ⌘B")}
+            title={tr("展开会话列表 ⌘B")}
             onClick={toggleSidebar}
             className="grid h-[26px] w-[26px] place-items-center rounded-md text-tx3 hover:bg-accent/10 hover:text-tx"
           >
@@ -137,7 +125,7 @@ export function Topbar() {
         {isChat ? (
           <>
             {activeRunId ? (
-              <span
+            <span
                 role="status"
                 aria-live="polite"
                 className={`inline-flex h-[23px] flex-none items-center gap-1.5 rounded-md border px-2 text-[10.5px] font-medium ${pulse.cls}`}
@@ -153,67 +141,64 @@ export function Topbar() {
                     />
                   )}
                 </span>
-                {pulse.label}
+                {phase === "error" && tools > 0 ? tr("已执行 {0} 次 · 中断", tools) : pulse.label}
               </span>
             ) : (
-              <Pill tone="idle">待命</Pill>
+              <Pill tone="idle">{tr("待命")}</Pill>
             )}
 
-            <span className="max-w-[300px] truncate text-[12.5px] font-medium">
-              {run?.title || (activeRunId ? "未命名任务" : "新任务")}
+            <span className="flex min-w-0 max-w-[480px] items-center gap-1.5 max-[480px]:max-w-none max-[480px]:flex-1">
+              {folderName && (
+                <span title={tr("所属目录：{0}", folderName)} className="inline-flex min-w-0 max-w-[40%] shrink-0 items-center gap-1 text-[10.5px] text-accent">
+                  <Folder size={12} aria-hidden="true" className="shrink-0" />
+                  <span className="truncate">{folderName}</span>
+                </span>
+              )}
+              {folderName && <span aria-hidden="true" className="text-tx3">/</span>}
+              <span className="min-w-0 truncate text-[12.5px] font-medium">
+                {run?.title || (activeRunId ? tr("未命名任务") : tr("新任务"))}
+              </span>
             </span>
-            <span className="hidden items-center gap-1.5 text-[10px] text-tx3 md:flex">
+            <span className={`hidden items-center gap-1.5 whitespace-nowrap text-[10px] text-tx3 ${stageOpen ? "" : "xl:flex"}`}>
               {activeRunId && <span className="font-mono">{activeRunId}</span>}
               {activeRunId && <span>·</span>}
-              <span>{tools} 次调用</span>
+              <span>{tr("{0} 次调用", tools)}</span>
               {running && (
                 <>
                   <span>·</span>
-                  <span className="font-mono">{fmtDuration(elapsed)}</span>
+                  <RunElapsed runId={activeRunId} />
                 </>
               )}
             </span>
             <span className="flex-1" />
-            <span className="hidden items-center gap-1.5 sm:flex">
-              <Pill tone="idle">camoufox</Pill>
-              <Pill tone="idle" className="font-mono">
-                {run?.provider_id || "自动模型"}
-              </Pill>
-            </span>
-            {running && activeRunId && (
-              <button
-                type="button"
-                onClick={stop}
-                className="inline-flex h-6 items-center gap-1 rounded-md bg-danger px-2 text-[10.5px] font-medium text-white hover:brightness-105"
-              >
-                <Square size={11} strokeWidth={2} />
-                停止
-              </button>
-            )}
             <button
               type="button"
-              aria-label="实时画面"
-              title="实时画面"
+              aria-label={tr("实时画面")}
+              title={tr("实时画面")}
               onClick={() => setStageOpen(!stageOpen)}
               data-active={stageOpen || undefined}
               className="grid h-[26px] w-[26px] place-items-center rounded-md text-tx3 hover:bg-accent/10 hover:text-tx"
             >
               <MonitorPlay size={14} strokeWidth={1.7} />
             </button>
-            <button
+            {!narrow && <button
               type="button"
-              aria-label="新分窗"
-              title="新分窗"
+              aria-label={tr("新分窗")}
+              title={tr("新分窗")}
               onClick={newPane}
               className="grid h-[26px] w-[26px] place-items-center rounded-md text-tx3 hover:bg-accent/10 hover:text-tx"
             >
               <Columns2 size={14} strokeWidth={1.7} />
-            </button>
+            </button>}
             <button
               type="button"
-              aria-label="执行记录面板"
-              title="执行记录面板"
-              onClick={toggleInspector}
+              aria-label={narrow ? tr("执行记录") : tr("执行记录面板")}
+              title={narrow ? tr("执行记录") : tr("执行记录面板")}
+              onClick={() => {
+                if (stageOpen) setStageOpen(false);
+                if (compact) setMobileInspectorOpen(true);
+                else if (!stageOpen || !useUi.getState().inspectorOpen) toggleInspector();
+              }}
               data-active={inspectorOpen || undefined}
               className={`grid h-[26px] w-[26px] place-items-center rounded-md hover:bg-accent/10 ${
                 inspectorOpen ? "text-accent" : "text-tx3 hover:text-tx"
@@ -224,37 +209,22 @@ export function Topbar() {
           </>
         ) : (
           <>
-            <span className="text-[12.5px] font-medium">{VIEW_LABEL[view] ?? view}</span>
+            <span className="text-[12.5px] font-medium">{viewLabel}</span>
             <span className="flex-1" />
-            <button
-              type="button"
-              aria-label="新分窗"
-              title="新分窗"
-              onClick={newPane}
-              className="grid h-[26px] w-[26px] place-items-center rounded-md text-tx3 hover:bg-accent/10 hover:text-tx"
-            >
-              <Columns2 size={14} strokeWidth={1.7} />
-            </button>
           </>
         )}
 
         <button
           type="button"
-          aria-label="命令面板 ⌘K"
-          title="命令面板 ⌘K"
+          aria-label={tr("命令面板 ⌘K")}
+          title={tr("命令面板 ⌘K")}
           onClick={() => setPaletteOpen(true)}
-          className="grid h-[26px] w-[26px] place-items-center rounded-md text-tx3 hover:bg-accent/10 hover:text-tx"
+          className={`inline-flex h-[26px] flex-none items-center justify-center gap-1.5 rounded-md text-tx3 hover:bg-accent/10 hover:text-tx ${isChat ? "w-[26px]" : "border border-line-strong bg-panel2 px-2"}`}
         >
           <Command size={14} strokeWidth={1.7} />
+          {!isChat && <kbd className="text-[10px]">⌘K</kbd>}
         </button>
-        {!isChat && (
-          <span className="hidden items-center gap-1 text-[10px] text-tx3 sm:flex">
-            <Terminal size={12} strokeWidth={1.7} />
-            ⌘K
-          </span>
-        )}
       </header>
-      {confirmNode}
     </>
   );
 }

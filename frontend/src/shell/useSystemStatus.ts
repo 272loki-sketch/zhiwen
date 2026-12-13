@@ -68,9 +68,12 @@ export function usePendingProposals(pollMs = 30000) {
     };
     tick();
     const id = window.setInterval(tick, pollMs);
+    const refresh = () => { void tick(); };
+    window.addEventListener("jh:proposals-changed", refresh);
     return () => {
       alive = false;
       window.clearInterval(id);
+      window.removeEventListener("jh:proposals-changed", refresh);
     };
   }, [pollMs]);
   return count;

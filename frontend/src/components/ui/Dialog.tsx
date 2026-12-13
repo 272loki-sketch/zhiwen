@@ -1,3 +1,4 @@
+import { tr } from "@/i18n";
 import * as React from "react";
 import { createPortal } from "react-dom";
 import { cn } from "./cn";
@@ -61,7 +62,7 @@ export function useConfirm() {
     okText: string;
     tone: "primary" | "danger";
     resolve?: (v: boolean) => void;
-  }>({ open: false, title: "", text: "", okText: "确定", tone: "danger" });
+  }>({ open: false, title: "", text: "", okText: tr("确定"), tone: "danger" });
 
   const confirm = React.useCallback(
     (opts: { title: string; text?: string; okText?: string; tone?: "primary" | "danger" }) =>
@@ -70,7 +71,7 @@ export function useConfirm() {
           open: true,
           title: opts.title,
           text: opts.text ?? "",
-          okText: opts.okText ?? "确定",
+          okText: opts.okText ?? tr("确定"),
           tone: opts.tone ?? "danger",
           resolve,
         });
@@ -97,7 +98,7 @@ export function useConfirm() {
               setState((s) => ({ ...s, open: false }));
             }}
           >
-            取消
+            {tr("取消")}
           </button>
           <button
             type="button"

@@ -1,3 +1,4 @@
+import { tr } from "@/i18n";
 import { create } from "zustand";
 import { post } from "@/lib/api";
 
@@ -71,7 +72,7 @@ export const useUpdate = create<UpdateState>((set, get) => ({
       set({
         ready: true,
         available: false,
-        error: err instanceof Error ? err.message : "检查更新失败",
+        error: err instanceof Error ? err.message : tr("检查更新失败"),
       });
     }
   },

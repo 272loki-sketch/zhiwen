@@ -810,7 +810,7 @@
     if (route === "/api/system/app/check-update") {
       // 演示环境固定比当前版本高一位，用来展示导航红点与「新版本」标识。
       rtState.app.last_checked_at = Date.now() / 1000;
-      rtState.app.latest_version = "v1.4.0";
+      rtState.app.latest_version = "v1.5.0";
       rtState.app.update_available = true;
       return jsonResponse(clone(rtState.app));
     }
@@ -900,14 +900,21 @@
       demo.providers = demo.providers.filter((x) => x.id !== seg[2]);
       return jsonResponse({ ok: true });
     }
+    if (seg[0] === "api" && seg[1] === "providers" && seg[3] === "default" && method === "POST") {
+      const provider = demo.providers.find((item) => item.id === seg[2]);
+      if (!provider) return notFound(route);
+      demo.providers.forEach((item) => { item.is_default = item === provider; });
+      return jsonResponse({ ok: true });
+    }
     if (seg[0] === "api" && seg[1] === "providers" && seg[3] === "test") {
       return jsonResponse({ ok: true, latency_ms: 420 + Math.round(Math.random() * 260), reply: "pong" });
     }
     if (route === "/api/providers/fetch-models") {
       return jsonResponse({
+        count: 2,
         models: [
-          { id: "demo-large", name: "demo-large" },
-          { id: "demo-small", name: "demo-small" },
+          { id: "demo-large", label: "demo-large", max_output_tokens: 16384 },
+          { id: "demo-small", label: "demo-small" },
         ],
       });
     }

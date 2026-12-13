@@ -1,3 +1,5 @@
+import { tr } from "@/i18n";
+import { bilingual } from "@/i18n/locale";
 import * as React from "react";
 import { cn } from "./cn";
 import { BlinkingEye } from "./BlinkingEye";
@@ -134,8 +136,8 @@ export function LabeledSwitch({
   on,
   onToggle,
   label,
-  onText = "开启",
-  offText = "关闭",
+  onText = tr("开启"),
+  offText = tr("关闭"),
 }: {
   on: boolean;
   onToggle: () => void;
@@ -143,13 +145,15 @@ export function LabeledSwitch({
   onText?: string;
   offText?: string;
 }) {
+  const stateText = on ? onText : offText;
+  const accessibleLabel = bilingual(`${label}：${stateText}`, `${label}: ${stateText}`);
   return (
     <button
       type="button"
       role="switch"
       aria-checked={on}
-      aria-label={`${label}：${on ? onText : offText}`}
-      title={`${label}：${on ? onText : offText}`}
+      aria-label={accessibleLabel}
+      title={accessibleLabel}
       onClick={onToggle}
       className={cn(
         "inline-flex h-[22px] flex-none items-center gap-1.5 rounded-full border px-2 text-[10px] font-semibold transition-colors",
@@ -213,9 +217,9 @@ export function Panel({
   return (
     <section className={cn("overflow-hidden rounded-[9px] border border-line bg-panel", className)}>
       {title && (
-        <header className="flex items-center justify-between border-b border-line px-2.5 py-2 text-[11px] font-semibold">
-          <span>{title}</span>
-          {extra && <span className="text-[9.5px] font-normal text-tx3">{extra}</span>}
+        <header className="flex flex-wrap items-center justify-between gap-1.5 border-b border-line px-2.5 py-2 text-[11px] font-semibold">
+          <span className="flex-none">{title}</span>
+          {extra && <span className="min-w-0 max-w-full text-[9.5px] font-normal text-tx3 [overflow-wrap:anywhere]">{extra}</span>}
         </header>
       )}
       <div className={cn("p-2.5", bodyClassName)}>{children}</div>

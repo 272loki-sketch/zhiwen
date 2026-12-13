@@ -1,18 +1,23 @@
-import { useEffect, useMemo, useState } from "react";
-import { ChevronRight, GitBranch, ListTree, Gauge } from "lucide-react";
+import { tr } from "@/i18n";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { ChevronDown, ChevronRight, GitBranch, ListTree, Gauge, Copy, Check, ArrowRight, ArrowDown, Radio } from "lucide-react";
 import { cn } from "@/components/ui/cn";
 import { useUi } from "@/stores/ui";
 import { fmtMs, describeTool, toolMeta, summarizeResult } from "./toolMeta";
-import { getJournal, subscribeJournal, type RawToolEvent } from "./toolJournal";
-import { usePlanEdges } from "./usePlan";
+import { getJournal, subscribeJournal } from "./toolJournal";
+import { flattenTools } from "./eventsView";
+import { toast } from "@/stores/toast";
+import { useRunSlice, type PlanRound, type TaskCheckpoint } from "@/stores/events";
 import { useTurnViews } from "./eventsView";
+import { copyText, fmtTime } from "@/lib/format";
+import { RunElapsed } from "./RunElapsed";
 
 type Tab = "exec" | "plan" | "usage";
 
 const TABS: Array<{ id: Tab; label: string; icon: typeof ListTree }> = [
-  { id: "exec", label: "执行", icon: ListTree },
-  { id: "plan", label: "计划", icon: GitBranch },
-  { id: "usage", label: "用量", icon: Gauge },
+  { id: "exec", get label() { return tr("执行"); }, icon: ListTree },
+  { id: "plan", get label() { return tr("计划"); }, icon: GitBranch },
+  { id: "usage", get label() { return tr("用量"); }, icon: Gauge },
 ];
 
 function fmtTokens(n: number) {
@@ -21,53 +26,104 @@ function fmtTokens(n: number) {
   return `${(n / 1000).toFixed(1)}k`;
 }
 
-export function ChatInspector() {
+export function ChatInspector({ sheet = false }: { sheet?: boolean }) {
   const runId = useUi((s) => s.activeRunId);
   const toggleInspector = useUi((s) => s.toggleInspector);
+  const setMobileInspectorOpen = useUi((s) => s.setMobileInspectorOpen);
+  const focusedTool = useUi((s) => s.focusedTool);
   const [tab, setTab] = useState<Tab>("exec");
-  const [events, setEvents] = useState<RawToolEvent[]>(() => getJournal(runId));
+  const subscribe = useCallback((notify: () => void) => subscribeJournal((id) => {
+    if (id === runId) notify();
+  }), [runId]);
+  const events = useSyncExternalStore(subscribe, () => getJournal(runId));
   const [focusId, setFocusId] = useState("");
   const [openId, setOpenId] = useState("");
-  const plan = usePlanEdges(runId);
-  const { usage, status } = useTurnViews(runId);
+  const [following, setFollowing] = useState(true);
+  const listRef = useRef<HTMLDivElement>(null);
+  const { turns, usage } = useTurnViews(runId);
 
-  useEffect(() => {
-    setEvents(getJournal(runId));
-    return subscribeJournal((rid) => {
-      if (rid === runId) setEvents(getJournal(runId).slice());
-    });
+  useLayoutEffect(() => {
+    setOpenId("");
+    setFocusId("");
+    setFollowing(true);
   }, [runId]);
 
   useEffect(() => {
+    const applyFocus = (callId: string) => {
+      if (!callId) return;
+      setTab("exec");
+      setFollowing(false);
+      setFocusId(callId);
+      setOpenId(callId);
+    };
     const onFocus = (e: Event) => {
       const detail = (e as CustomEvent<{ callId: string }>).detail;
-      if (!detail?.callId) return;
-      setTab("exec");
-      setFocusId(detail.callId);
-      setOpenId(detail.callId);
-      document.getElementById(`ev-${detail.callId}`)?.scrollIntoView({ block: "nearest" });
+      if (detail?.callId) applyFocus(detail.callId);
     };
     window.addEventListener("jh:focus-tool", onFocus);
     return () => window.removeEventListener("jh:focus-tool", onFocus);
   }, []);
 
-  const running = events.filter((e) => e.status === "running").length;
-  const done = events.filter((e) => e.status === "ok").length;
-  const failed = events.filter((e) => e.status === "fail" || e.status === "skipped").length;
+  useEffect(() => {
+    if (!focusedTool?.callId) return;
+    if (focusedTool.runId && focusedTool.runId !== runId) return;
+    setTab("exec");
+    setFollowing(false);
+    setFocusId(focusedTool.callId);
+    setOpenId(focusedTool.callId);
+  }, [focusedTool, runId]);
 
-  const totalMs = useMemo(() => events.reduce((acc, e) => acc + (e.durationMs || 0), 0), [events]);
+  const timeline = useMemo(() => {
+    const fromTurns = flattenTools(turns);
+    if (!fromTurns.length) return events;
+    if (!events.length) return fromTurns;
+    const byId = new Map(events.map((item) => [item.callId, item]));
+    const seenIds = new Set<string>();
+    const merged = fromTurns.map((item) => {
+      seenIds.add(item.callId);
+      const live = byId.get(item.callId);
+      if (!live) return item;
+      return {
+        ...item,
+        ...live,
+        args: live.args ?? item.args,
+        resultPreview: live.resultPreview || item.resultPreview,
+        durationMs: live.durationMs || item.durationMs,
+      };
+    });
+    for (const item of events) {
+      if (!seenIds.has(item.callId)) merged.push(item);
+    }
+    return merged;
+  }, [events, turns]);
+  const counts = useMemo(() => {
+    const totals = { running: 0, ok: 0, fail: 0, skipped: 0 };
+    for (const entry of timeline) totals[entry.status] += 1;
+    return totals;
+  }, [timeline]);
+
+  useLayoutEffect(() => {
+    const list = listRef.current;
+    if (tab === "exec" && following && list) list.scrollTop = list.scrollHeight;
+  }, [tab, following, timeline, runId]);
+
+  useLayoutEffect(() => {
+    if (tab !== "exec" || !focusId) return;
+    document.getElementById(`ev-${focusId}`)?.scrollIntoView({ block: "nearest" });
+  }, [tab, focusId]);
 
   return (
-    <aside aria-label="会话执行记录" className="flex min-h-0 flex-col border-l border-line bg-panel">
+    <aside aria-label={tr("会话执行记录")} className="flex h-full min-h-0 min-w-0 flex-col border-l border-line bg-panel">
       <div className="flex h-12 flex-none items-center gap-1 border-b border-line px-2.5">
-        <div className="flex flex-1 gap-px">
+        <div role="tablist" aria-label={tr("执行检查器视图")} className="flex flex-1 gap-px">
           {TABS.map((t) => {
             const Icon = t.icon;
             return (
               <button
                 key={t.id}
                 type="button"
-                aria-pressed={tab === t.id}
+                role="tab"
+                aria-selected={tab === t.id}
                 onClick={() => setTab(t.id)}
                 className={cn(
                   "inline-flex h-[25px] items-center gap-1 rounded-md px-2 text-[10.5px] transition-colors",
@@ -82,42 +138,80 @@ export function ChatInspector() {
         </div>
         <button
           type="button"
-          aria-label="收起检查器"
-          title="收起检查器"
-          onClick={toggleInspector}
+          aria-label={tr("收起检查器")}
+          title={tr("收起检查器")}
+          onClick={() => sheet ? setMobileInspectorOpen(false) : toggleInspector()}
           className="grid h-[26px] w-[26px] place-items-center rounded-md text-tx3 hover:bg-accent/10 hover:text-tx"
         >
           <ChevronRight size={14} strokeWidth={1.8} />
         </button>
       </div>
 
-      <div className="min-h-0 flex-1 overflow-auto p-2 pb-3.5">
-        {tab === "exec" && (
-          <>
-            <div className="flex items-center justify-between px-1 py-1.5 text-[9.5px] uppercase tracking-wide text-tx3">
-              <span>本轮 · {events.length} 次调用</span>
-              <span>{totalMs ? fmtMs(totalMs) : "—"}</span>
+      {tab === "exec" && (
+        <>
+          <section aria-label={tr("执行记录概览")} className="shrink-0 border-b border-line bg-panel px-3 py-2">
+            <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 text-[10.5px] text-tx2">
+              <h3 className="font-medium">{tr("执行记录概览")} · {tr("{0} 次调用", timeline.length)}</h3>
+              {runId && <RunElapsed runId={runId} />}
             </div>
-            <div className="mb-2 flex gap-1.5 px-1 text-[9.5px] text-tx3">
-              <span className="text-accent">运行 {running}</span>
-              <span className="text-teal">完成 {done}</span>
-              <span className="text-danger">异常 {failed}</span>
-              <span className="ml-auto">{status}</span>
+            <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-[10px]">
+              <span className="text-accent">{tr("运行")} {counts.running}</span>
+              <span className="text-teal">{tr("完成")} {counts.ok}</span>
+              <span className="text-danger">{tr("异常")} {counts.fail}</span>
+              {counts.skipped > 0 && <span className="text-amber">{tr("跳过")} {counts.skipped}</span>}
+              {timeline.length > 0 && (
+                <button
+                  type="button"
+                  aria-pressed={following}
+                  title={following ? tr("暂停跟踪") : tr("回到最新")}
+                  onClick={() => {
+                    setFocusId("");
+                    setFollowing(!following);
+                  }}
+                  className={cn("ml-auto inline-flex min-h-6 items-center gap-1 rounded px-1.5", following ? "bg-accent/10 text-accent" : "text-tx2 hover:bg-accent/8")}
+                >
+                  {following ? <Radio size={12} aria-hidden="true" /> : <ArrowDown size={12} aria-hidden="true" />}
+                  {following ? tr("跟踪最新") : tr("回到最新")}
+                </button>
+              )}
             </div>
-            {events.length === 0 && (
+          </section>
+          <div
+            ref={listRef}
+            aria-label={tr("工具调用列表")}
+            tabIndex={0}
+            onScroll={(event) => {
+              const list = event.currentTarget;
+              if (list.scrollHeight - list.scrollTop - list.clientHeight > 24) setFollowing(false);
+            }}
+            className="min-h-0 flex-1 overflow-auto overscroll-contain p-2 pb-3.5 [overflow-anchor:none]"
+          >
+            {timeline.length === 0 && (
               <p className="px-1.5 py-6 text-center text-[10.5px] leading-relaxed text-tx3">
-                还没有工具调用记录。发起任务后，这里会按时间列出每次调用的参数与结果。
+                {tr("还没有工具调用记录。发起任务后，这里会按时间列出每次调用的参数与结果。")}
               </p>
             )}
-            {events.map((ev, i) => {
+            {timeline.map((ev, i) => {
               const meta = toolMeta(ev.name);
               const target = describeTool(ev.name, ev.args);
               const sum = summarizeResult(ev.name, ev.resultPreview);
               const open = openId === ev.callId;
+              const statusText = ev.status === "skipped"
+                ? tr("已跳过")
+                : ev.status === "running"
+                  ? tr("执行中")
+                  : ev.status === "fail" && sum.ok
+                    ? tr("执行失败")
+                    : ev.resultPreview
+                      ? sum.text
+                      : "";
+              const subline = [target, statusText].filter(Boolean).join(" · ");
               return (
                 <div key={ev.callId || `${ev.name}-${i}`} id={ev.callId ? `ev-${ev.callId}` : undefined}>
                   <button
                     type="button"
+                    aria-expanded={open}
+                    title={ev.name ? `${meta.label} (${ev.name})` : meta.label}
                     onClick={() => setOpenId(open ? "" : ev.callId)}
                     className={cn(
                       "flex w-full items-start gap-2 rounded-md px-1 py-1.5 text-left transition-colors hover:bg-accent/6",
@@ -138,75 +232,41 @@ export function ChatInspector() {
                     </span>
                     <span className="min-w-0 flex-1">
                       <span className="flex items-center gap-1.5">
-                        <span className="truncate font-mono text-[10px] text-tx2">{ev.name || meta.label}</span>
+                        <span className="truncate text-[11px] font-medium text-tx/90">{meta.label || ev.name}</span>
                         <span className="ml-auto flex-none font-mono text-[9px] text-tx3">{fmtMs(ev.durationMs)}</span>
                       </span>
-                      <span className="mt-0.5 block truncate text-[9.5px] text-tx3">
-                        {target || meta.label}
-                        {ev.resultPreview ? ` · ${sum.text}` : ""}
-                      </span>
+                      {subline && (
+                        <span className="mt-0.5 block truncate text-[9.5px] text-tx3">
+                          {subline}
+                        </span>
+                      )}
                     </span>
                   </button>
                   {open && (
                     <div className="mx-1 mb-2 rounded-md border border-line bg-bg">
-                      <div className="flex items-center gap-1 border-b border-line px-2 py-1 text-[9.5px] text-tx2">
-                        参数与结果
-                        {ev.repeatFailure && <span className="text-danger">· 熔断跳过</span>}
-                      </div>
-                      <pre className="max-h-[180px] overflow-auto whitespace-pre-wrap break-all px-2 py-2 font-mono text-[10px] leading-relaxed text-tx2">
-{JSON.stringify(ev.args ?? {}, null, 2)}
-                      </pre>
-                      {ev.resultPreview && (
-                        <pre className="max-h-[220px] overflow-auto whitespace-pre-wrap break-all border-t border-line px-2 py-2 font-mono text-[10px] leading-relaxed text-tx2">
-{ev.resultPreview}
-                        </pre>
+                      {ev.name && ev.name !== meta.label && (
+                        <p className="px-2 py-1 font-mono text-[9.5px] text-tx3">{ev.name}</p>
                       )}
+                      {ev.repeatFailure && <p className="px-2 py-1 text-[10px] text-danger">{tr("重复失败熔断")}</p>}
+                      <ToolDetail label={tr("参数")} value={ev.args} />
+                      {ev.resultPreview && <ToolDetail label={tr("结果")} value={ev.resultPreview} />}
                     </div>
                   )}
                 </div>
               );
             })}
-          </>
-        )}
+          </div>
+        </>
+      )}
 
-        {tab === "plan" && (
-          <>
-            <div className="flex items-center justify-between px-1 py-1.5 text-[9.5px] uppercase tracking-wide text-tx3">
-              <span>DAG 计划</span>
-              <span>{plan ? `第 ${plan.step + 1} 步` : "—"}</span>
-            </div>
-            {!plan && (
-              <p className="px-1.5 py-6 text-center text-[10.5px] leading-relaxed text-tx3">
-                本次运行还没有产生并行计划。当 Agent 同时发起多个工具调用时，依赖关系会显示在这里。
-              </p>
-            )}
-            {plan?.edges.map((n) => {
-              const meta = toolMeta(n.tool);
-              return (
-                <div key={n.id} className="mb-1.5 rounded-md border border-line bg-accent/4 px-2 py-1.5">
-                  <div className="flex items-center gap-1.5">
-                    <span className="grid h-4 w-4 place-items-center rounded bg-accent/13 font-mono text-[9px] text-accent">
-                      {meta.glyph}
-                    </span>
-                    <span className="truncate font-mono text-[10px] text-tx2">{n.tool}</span>
-                    <span className="ml-auto rounded border border-line px-1 text-[9px] text-tx3">{n.policy}</span>
-                  </div>
-                  {n.depends_on.length > 0 && (
-                    <div className="mt-1 truncate pl-5 text-[9.5px] text-tx3">
-                      依赖 {n.depends_on.length} 个前置节点
-                    </div>
-                  )}
-                </div>
-              );
-            })}
-          </>
-        )}
+      {tab !== "exec" && <div className="min-h-0 flex-1 overflow-auto p-2 pb-3.5">
+        {tab === "plan" && <TaskProgress runId={runId} />}
 
         {tab === "usage" && (
           <>
             <div className="flex items-center justify-between px-1 py-1.5 text-[9.5px] uppercase tracking-wide text-tx3">
-              <span>本次运行</span>
-              <span>{usage.calls} 次请求</span>
+              <span>{tr("本次运行")}</span>
+              <span>{tr("{0} 次请求", usage.calls)}</span>
             </div>
             <div className="rounded-md border border-line bg-accent/4 px-2 py-2">
               {[
@@ -221,11 +281,235 @@ export function ChatInspector() {
               ))}
             </div>
             <p className="px-1 pt-2.5 text-[9.5px] leading-relaxed text-tx3">
-              以上为运行累计值。上下文占用比例需要后端在 usage 事件补充 last_turn_prompt_tokens 与 context_window 后才能展示。
+              {tr("以上为运行累计值。上下文占用比例需要后端在 usage 事件补充 last_turn_prompt_tokens 与 context_window 后才能展示。")}
             </p>
           </>
         )}
-      </div>
+      </div>}
     </aside>
   );
+}
+
+function statusLabel(status: PlanRound["status"]) {
+  return {
+    idle: tr("待命"),
+    running: tr("执行中"),
+    waiting_for_human: tr("等待人工"),
+    completed: tr("已完成"),
+    stopped: tr("已停止"),
+    error: tr("执行中断"),
+  }[status];
+}
+
+function statusPillCls(status: PlanRound["status"]) {
+  return cn("shrink-0 rounded-md border border-line px-1.5 py-0.5 text-[10px]", {
+    "bg-accent/10 text-accent": status === "running",
+    "bg-teal/10 text-teal": status === "completed",
+    "text-amber": status === "waiting_for_human",
+    "text-danger": status === "error",
+    "text-tx3": status === "idle" || status === "stopped",
+  });
+}
+
+function CheckpointDetail({ checkpoint, showNext }: { checkpoint: TaskCheckpoint; showNext: boolean }) {
+  return (
+    <div className="space-y-2 rounded-md border border-line bg-bg/70 px-2.5 py-2 text-[10.5px] leading-relaxed text-tx2">
+      {(checkpoint.label || checkpoint.savedAt > 0) && (
+        <div className="flex items-center justify-between gap-2">
+          {checkpoint.label && <h5 className="font-medium text-tx">{checkpoint.label}</h5>}
+          {checkpoint.savedAt > 0 && (
+            <span className="shrink-0 font-mono text-[9.5px] text-tx3">{fmtTime(checkpoint.savedAt)}</span>
+          )}
+        </div>
+      )}
+      {!!checkpoint.completed.length && (
+        <section>
+          <h6 className="mb-1 text-[9.5px] font-medium text-tx3">{tr("已完成事项")}</h6>
+          <ul className="space-y-1">
+            {checkpoint.completed.map((item, index) => (
+              <li key={index} className="flex items-start gap-1.5">
+                <Check size={12} aria-hidden="true" className="mt-0.5 shrink-0 text-teal" />
+                <span>{item}</span>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+      {checkpoint.nextAction && showNext && (
+        <section>
+          <h6 className="mb-1 text-[9.5px] font-medium text-tx3">{tr("下一步")}</h6>
+          <p className="flex items-start gap-1.5">
+            <ArrowRight size={12} aria-hidden="true" className="mt-0.5 shrink-0 text-accent" />
+            <span>{checkpoint.nextAction}</span>
+          </p>
+        </section>
+      )}
+      {!!checkpoint.acceptanceCriteria.length && (
+        <section>
+          <h6 className="mb-1 text-[9.5px] font-medium text-tx3">{tr("验收标准")}</h6>
+          <ul className="list-disc space-y-1 pl-4">
+            {checkpoint.acceptanceCriteria.map((item, index) => <li key={index}>{item}</li>)}
+          </ul>
+        </section>
+      )}
+    </div>
+  );
+}
+
+function TaskProgress({ runId }: { runId: string }) {
+  const slice = useRunSlice(runId);
+  const status = slice?.status ?? "idle";
+  const rounds = useMemo<PlanRound[]>(() => {
+    if (slice?.planRounds?.length) return slice.planRounds;
+    const users = (slice?.turns ?? []).filter((turn) => turn.role === "user");
+    return users.map((turn, idx) => ({
+      index: idx + 1,
+      goal: turn.text,
+      startedAt: turn.ts,
+      endedAt: 0,
+      status: idx === users.length - 1 ? status : "completed",
+      toolCount: 0,
+      checkpoints: idx === users.length - 1 && slice?.checkpoint ? [slice.checkpoint] : [],
+    }));
+  }, [slice?.planRounds, slice?.turns, slice?.checkpoint, status]);
+
+  const [expanded, setExpanded] = useState<Record<number, boolean>>({});
+  const latestIndex = rounds[rounds.length - 1]?.index ?? 0;
+
+  useEffect(() => {
+    setExpanded({});
+  }, [runId]);
+
+  useEffect(() => {
+    if (latestIndex > 0) {
+      setExpanded((prev) => ({ ...prev, [latestIndex]: true }));
+    }
+  }, [latestIndex]);
+
+  const toggleRound = (index: number) => {
+    setExpanded((prev) => ({ ...prev, [index]: !(prev[index] ?? index === latestIndex) }));
+  };
+
+  return (
+    <div className="flex flex-col gap-2.5 [overflow-wrap:anywhere]">
+      <div className="flex items-center justify-between gap-2 px-1 py-1 text-[11px]">
+        <div className="flex items-center gap-1.5">
+          <h3 className="font-medium text-tx2">{tr("任务计划与进度")}</h3>
+          {rounds.length > 0 && (
+            <span className="font-mono text-[10px] text-tx3">· {tr("共 {0} 轮", rounds.length)}</span>
+          )}
+        </div>
+        <span className={statusPillCls(status)}>{statusLabel(status)}</span>
+      </div>
+
+      {rounds.length === 0 ? (
+        <p className="px-1 text-[11px] leading-relaxed text-tx3">
+          {runId ? tr("本轮暂无已记录的任务检查点。") : tr("发起任务后，这里会按轮次记录任务目标、工具调用与阶段检查点。")}
+        </p>
+      ) : (
+        <div className="flex flex-col gap-2">
+          {rounds.map((round) => {
+            const isLatest = round.index === latestIndex;
+            const isOpen = expanded[round.index] ?? isLatest;
+            const latestCp = round.checkpoints[round.checkpoints.length - 1];
+            const activeRound = isLatest && (round.status === "running" || round.status === "waiting_for_human");
+            return (
+              <section
+                key={round.index}
+                className={cn(
+                  "overflow-hidden rounded-lg border bg-panel2/50 transition-colors",
+                  activeRound ? "border-accent/35 bg-accent/5" : "border-line"
+                )}
+              >
+                <button
+                  type="button"
+                  aria-expanded={isOpen}
+                  onClick={() => toggleRound(round.index)}
+                  className="flex w-full flex-col gap-1.5 px-2.5 py-2 text-left hover:bg-accent/6"
+                >
+                  <div className="flex w-full items-center gap-1.5 text-[10px]">
+                    {isOpen
+                      ? <ChevronDown size={12} className="shrink-0 text-tx3" aria-hidden="true" />
+                      : <ChevronRight size={12} className="shrink-0 text-tx3" aria-hidden="true" />}
+                    <span className="font-medium text-tx">{tr("第 {0} 轮", round.index)}</span>
+                    <span className={statusPillCls(round.status)}>{statusLabel(round.status)}</span>
+                    <span className="ml-auto flex items-center gap-1.5 font-mono text-[9.5px] text-tx3">
+                      {round.toolCount > 0 && <span>{tr("{0} 次调用", round.toolCount)}</span>}
+                      {round.checkpoints.length > 0 && <span>{tr("{0} 个检查点", round.checkpoints.length)}</span>}
+                      {round.startedAt > 0 && <span>{fmtTime(round.startedAt)}</span>}
+                    </span>
+                  </div>
+                  {!isOpen && (
+                    <div className="pl-[18px]">
+                      <p className="line-clamp-2 text-[11px] leading-snug text-tx2">{round.goal}</p>
+                      {latestCp?.label && (
+                        <p className="mt-1 truncate text-[10px] text-teal">{latestCp.label}</p>
+                      )}
+                    </div>
+                  )}
+                </button>
+                {isOpen && (
+                  <div className="space-y-2.5 border-t border-line px-2.5 py-2">
+                    <section>
+                      <h4 className="mb-1 text-[9.5px] font-medium text-tx3">
+                        {isLatest ? tr("当前任务目标") : tr("任务目标")}
+                      </h4>
+                      <p className="whitespace-pre-wrap text-[11.5px] leading-relaxed text-tx">{round.goal}</p>
+                    </section>
+                    {round.checkpoints.length > 0 ? (
+                      <div className="space-y-2">
+                        {round.checkpoints.map((cp, idx) => (
+                          <CheckpointDetail
+                            key={`${cp.savedAt}-${idx}`}
+                            checkpoint={cp}
+                            showNext={idx === round.checkpoints.length - 1 && round.status !== "completed"}
+                          />
+                        ))}
+                      </div>
+                    ) : (
+                      <p className="text-[10.5px] leading-relaxed text-tx3">
+                        {activeRound
+                          ? tr("本轮暂无已记录的任务检查点。")
+                          : round.toolCount > 0
+                            ? tr("本轮共执行 {0} 次工具调用，未记录阶段检查点。", round.toolCount)
+                            : tr("本轮未记录阶段检查点。")}
+                      </p>
+                    )}
+                  </div>
+                )}
+              </section>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function ToolDetail({ label, value }: { label: string; value: unknown }) {
+  const text = formatJson(value);
+  const copy = async () => {
+    const copied = await copyText(text).catch(() => false);
+    toast(copied ? tr("已复制{0}", label) : tr("复制失败"), !copied);
+  };
+  return (
+    <>
+      <div className="flex items-center justify-between border-y border-line px-2 py-1 text-[10px] text-tx3">
+        <span>{label}</span>
+        <button type="button" onClick={copy} className="inline-flex items-center gap-1 hover:text-tx">
+          <Copy size={10} />{tr("复制{0}", label)}
+        </button>
+      </div>
+      <pre className="max-h-[220px] overflow-auto whitespace-pre-wrap break-all p-2 font-mono text-[10px] leading-relaxed text-tx2">{text}</pre>
+    </>
+  );
+}
+
+function formatJson(value: unknown): string {
+  if (typeof value !== "string") return JSON.stringify(value ?? {}, null, 2);
+  try {
+    return JSON.stringify(JSON.parse(value), null, 2);
+  } catch {
+    return value;
+  }
 }

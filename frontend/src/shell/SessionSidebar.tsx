@@ -1,37 +1,30 @@
+import { tr } from "@/i18n";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { DndContext, PointerSensor, useSensor, useSensors, type DragEndEvent } from "@dnd-kit/core";
-import {
-  LogOut,
-  Moon,
-  Plus,
-  Search,
-  Sun,
-  PanelLeftClose,
-  FolderPlus,
-} from "lucide-react";
+import { Plus, Search, PanelLeftClose, FolderPlus } from "lucide-react";
 import { useUi } from "@/stores/ui";
 import { useRuns } from "@/stores/runs";
 import { toast } from "@/stores/toast";
-import { get, post } from "@/lib/api";
+import { get } from "@/lib/api";
 import { copyText } from "@/lib/format";
 import type { Folder, RunMeta } from "@/lib/types";
 import { IconButton, Input } from "@/components/ui/primitives";
 import { Dialog, useConfirm } from "@/components/ui/Dialog";
 import { FolderGroup } from "@/sessions/FolderGroup";
 import { ContextMenu, icons, type MenuAction } from "@/sessions/ContextMenu";
-import { useSessionUser } from "./useSystemStatus";
 
 type Tab = "active" | "archived";
 
 export function SessionSidebar() {
   const activeRunId = useUi((s) => s.activeRunId);
+  const draftFolderId = useUi((s) => s.draftFolderId);
   const openRun = useUi((s) => s.openRun);
   const addPane = useUi((s) => s.addPane);
   const toggleSidebar = useUi((s) => s.toggleSidebar);
-  const toggleTheme = useUi((s) => s.toggleTheme);
-  const theme = useUi((s) => s.theme);
   const sidebarWidth = useUi((s) => s.sidebarWidth);
   const setSidebarWidth = useUi((s) => s.setSidebarWidth);
+  const mobileSidebarOpen = useUi((s) => s.mobileSidebarOpen);
+  const setMobileSidebarOpen = useUi((s) => s.setMobileSidebarOpen);
 
   const runs = useRuns((s) => s.runs);
   const folders = useRuns((s) => s.folders);
@@ -54,17 +47,12 @@ export function SessionSidebar() {
   const [folderDialog, setFolderDialog] = useState(false);
   const [folderName, setFolderName] = useState("");
   const { confirm, confirmNode } = useConfirm();
-  const user = useSessionUser();
   const rootRef = useRef<HTMLElement>(null);
   const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 4 } }));
 
   useEffect(() => {
     load();
   }, [load]);
-
-  useEffect(() => {
-    document.documentElement.dataset.view = "chat";
-  }, []);
 
   // App 的网格列宽写死 264px；拖拽时只替换第二列，保留是否含右栏的原始结构。
   useLayoutEffect(() => {
@@ -116,12 +104,23 @@ export function SessionSidebar() {
     const runId = String(e.active.data.current?.runId ?? "");
     const folderId = String(e.over?.data.current?.folderId ?? "");
     if (!runId || !e.over) return;
+    const run = source.find((item) => item.id === runId);
+    if (!run || (run.folder_id ?? "") === folderId) return;
     try {
       await moveFolder(runId, folderId);
-      toast(folderId ? "已移入目录" : "已移出目录");
+      setCollapsed((current) => ({ ...current, [folderId || "__loose"]: false }));
+      const folder = folders.find((item) => item.id === folderId);
+      toast(folder ? tr("已移入「{0}」", folder.name) : tr("已移出目录"));
     } catch (err) {
-      toast(err instanceof Error ? err.message : "移动失败", true);
+      toast(err instanceof Error ? err.message : tr("移动失败"), true);
     }
+  };
+
+  const createTask = (folderId = "") => {
+    setTab("active");
+    setQuery("");
+    if (folderId) setCollapsed((current) => ({ ...current, [folderId]: false }));
+    openRun("", folderId);
   };
 
   const startRename = (kind: "run" | "folder", id: string, value: string) =>
@@ -136,89 +135,89 @@ export function SessionSidebar() {
       if (renaming.kind === "run") await patchRun(renaming.id, { title: name });
       else await renameFolder(renaming.id, name);
     } catch (err) {
-      toast(err instanceof Error ? err.message : "重命名失败", true);
+      toast(err instanceof Error ? err.message : tr("重命名失败"), true);
     }
   };
 
   const runActions = (run: RunMeta): MenuAction[] => [
     {
       key: "rename",
-      label: "重命名",
+      label: tr("重命名"),
       icon: icons.Pencil,
       hint: "F2",
       onRun: () => startRename("run", run.id, run.title ?? ""),
     },
     {
       key: "auto",
-      label: "智能命名",
+      label: tr("智能命名"),
       icon: icons.Sparkles,
       onRun: async () => {
         try {
           await autoTitle(run.id);
-          toast("已生成标题");
+          toast(tr("已生成标题"));
         } catch (err) {
-          toast(err instanceof Error ? err.message : "智能命名失败", true);
+          toast(err instanceof Error ? err.message : tr("智能命名失败"), true);
         }
       },
     },
     {
       key: "pin",
-      label: run.is_pinned ? "取消置顶" : "置顶",
+      label: run.is_pinned ? tr("取消置顶") : tr("置顶"),
       icon: icons.Pin,
-      onRun: () => patchRun(run.id, { is_pinned: !run.is_pinned }).catch(() => toast("操作失败", true)),
+      onRun: () => patchRun(run.id, { is_pinned: !run.is_pinned }).catch(() => toast(tr("操作失败"), true)),
     },
     {
       key: "archive",
-      label: run.is_archived ? "取消归档" : "归档",
+      label: run.is_archived ? tr("取消归档") : tr("归档"),
       icon: icons.Archive,
       onRun: async () => {
         try {
           await patchRun(run.id, { is_archived: !run.is_archived });
           await load();
-          toast(run.is_archived ? "已取消归档" : "已归档");
+          toast(run.is_archived ? tr("已取消归档") : tr("已归档"));
         } catch {
-          toast("归档失败", true);
+          toast(tr("归档失败"), true);
         }
       },
     },
     {
       key: "pane",
-      label: "在新分窗打开",
+      label: tr("在新分窗打开"),
       icon: icons.Columns2,
       onRun: () => addPane(run.id),
     },
     {
       key: "separate",
-      label: "独立窗口打开",
+      label: tr("独立窗口打开"),
       icon: icons.ExternalLink,
       onRun: () => window.open(`/?standalone=1&run=${encodeURIComponent(run.id)}`, "_blank", "noopener"),
     },
     {
       key: "copy",
-      label: "复制运行 ID",
+      label: tr("复制运行 ID"),
       icon: icons.Copy,
       onRun: async () => {
         await copyText(run.id);
-        toast("已复制运行 ID");
+        toast(tr("已复制运行 ID"));
       },
     },
     {
       key: "delete",
-      label: "删除会话",
+      label: tr("删除会话"),
       icon: icons.Trash2,
       danger: true,
       onRun: async () => {
         const ok = await confirm({
-          title: "删除这个会话？",
-          text: "会话记录与对应沙盒目录会被清理，无法恢复。",
-          okText: "删除",
+          title: tr("删除这个会话？"),
+          text: tr("会话记录与对应沙盒目录会被清理，无法恢复。"),
+          okText: tr("删除"),
         });
         if (!ok) return;
         try {
           await removeRun(run.id);
-          toast("已删除");
+          toast(tr("已删除"));
         } catch (err) {
-          toast(err instanceof Error ? err.message : "删除失败", true);
+          toast(err instanceof Error ? err.message : tr("删除失败"), true);
         }
       },
     },
@@ -226,28 +225,34 @@ export function SessionSidebar() {
 
   const folderActions = (folder: Folder): MenuAction[] => [
     {
+      key: "new-task",
+      label: tr("新建任务"),
+      icon: icons.Plus,
+      onRun: () => createTask(folder.id),
+    },
+    {
       key: "rename",
-      label: "重命名目录",
+      label: tr("重命名目录"),
       icon: icons.Pencil,
       onRun: () => startRename("folder", folder.id, folder.name),
     },
     {
       key: "delete",
-      label: "删除目录",
+      label: tr("删除目录"),
       icon: icons.Trash2,
       danger: true,
       onRun: async () => {
         const ok = await confirm({
-          title: `删除目录「${folder.name}」？`,
-          text: "目录内的会话会回到「未分组」，不会删除会话本身。",
-          okText: "删除目录",
+          title: tr("删除目录「{0}」？", folder.name),
+          text: tr("目录内的会话会回到「未分组」，不会删除会话本身。"),
+          okText: tr("删除目录"),
         });
         if (!ok) return;
         try {
           await deleteFolder(folder.id);
-          toast("已删除目录");
+          toast(tr("已删除目录"));
         } catch (err) {
-          toast(err instanceof Error ? err.message : "删除目录失败", true);
+          toast(err instanceof Error ? err.message : tr("删除目录失败"), true);
         }
       },
     },
@@ -260,19 +265,10 @@ export function SessionSidebar() {
     if (!name) return;
     try {
       await createFolder(name);
-      toast("已创建目录");
+      toast(tr("已创建目录"));
     } catch (err) {
-      toast(err instanceof Error ? err.message : "创建目录失败", true);
+      toast(err instanceof Error ? err.message : tr("创建目录失败"), true);
     }
-  };
-
-  const logout = async () => {
-    try {
-      await post("/api/auth/logout");
-    } catch {
-      /* 忽略 */
-    }
-    location.replace("/login");
   };
 
   const startResize = (e: React.PointerEvent) => {
@@ -291,24 +287,24 @@ export function SessionSidebar() {
   return (
     <aside
       ref={rootRef}
-      aria-label="会话列表"
-      className="relative flex min-h-0 flex-col border-r border-line bg-panel"
-      style={{ width: sidebarWidth }}
+      aria-label={tr("会话列表")}
+      className="relative flex h-full min-h-0 flex-col border-r border-line bg-panel"
+      style={{ width: mobileSidebarOpen ? "100%" : sidebarWidth }}
     >
       <div className="flex flex-col gap-2 px-3 pb-2 pt-3">
         <div className="flex items-center justify-between px-0.5">
-          <span className="text-[10.5px] font-semibold uppercase tracking-[0.06em] text-tx3">会话</span>
+          <span className="text-[10.5px] font-semibold uppercase tracking-[0.06em] text-tx3">{tr("会话")}</span>
           <div className="flex items-center gap-1">
             <button
               type="button"
-              aria-label="新建目录"
-              title="新建目录"
+              aria-label={tr("新建目录")}
+              title={tr("新建目录")}
               onClick={() => setFolderDialog(true)}
               className="grid h-[26px] w-[26px] place-items-center rounded-md text-tx3 hover:bg-accent/10 hover:text-tx"
             >
               <FolderPlus size={14} strokeWidth={1.7} />
             </button>
-            <IconButton label="收起侧栏 ⌘B" onClick={toggleSidebar}>
+            <IconButton label={tr("收起侧栏 ⌘B")} onClick={() => mobileSidebarOpen ? setMobileSidebarOpen(false) : toggleSidebar()}>
               <PanelLeftClose size={14} strokeWidth={1.7} />
             </IconButton>
           </div>
@@ -316,14 +312,11 @@ export function SessionSidebar() {
 
         <button
           type="button"
-          onClick={() => {
-            openRun("");
-            toast("新建任务：在输入框描述目标");
-          }}
+          onClick={() => createTask()}
           className="flex h-[31px] items-center justify-center gap-1.5 rounded-lg bg-[linear-gradient(180deg,#8794f5,#6f7de9)] text-[12px] font-semibold text-[#0b0c16] shadow-[inset_0_1px_0_rgba(255,255,255,.18)] hover:brightness-105"
         >
           <Plus size={14} strokeWidth={2} />
-          新建任务
+          {tr("新建任务")}
         </button>
 
         <label className="flex h-[30px] items-center gap-1.5 rounded-lg border border-line bg-panel2 px-2 text-tx3">
@@ -331,14 +324,14 @@ export function SessionSidebar() {
           <Input
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="搜索会话…"
-            aria-label="搜索会话"
+            placeholder={tr("搜索会话…")}
+            aria-label={tr("搜索会话")}
             className="h-auto border-0 bg-transparent p-0 text-[12px] focus:border-0"
           />
           <span className="rounded border border-line-strong px-1 py-0.5 font-mono text-[10px] text-tx3">⌘K</span>
         </label>
 
-        <div role="tablist" aria-label="会话范围" className="flex gap-0.5 rounded-[7px] border border-line bg-panel2 p-0.5">
+        <div role="tablist" aria-label={tr("会话范围")} className="flex gap-0.5 rounded-[7px] border border-line bg-panel2 p-0.5">
           {(["active", "archived"] as Tab[]).map((t) => (
             <button
               key={t}
@@ -350,7 +343,7 @@ export function SessionSidebar() {
                 tab === t ? "bg-elev text-tx shadow-[0_1px_2px_rgba(0,0,0,.25)]" : "text-tx3"
               }`}
             >
-              {t === "active" ? "活跃" : "已归档"}
+              {t === "active" ? tr("活跃") : tr("已归档")}
             </button>
           ))}
         </div>
@@ -358,10 +351,10 @@ export function SessionSidebar() {
 
       <DndContext sensors={sensors} onDragEnd={onDragEnd}>
         <div className="min-h-0 flex-1 overflow-auto px-2 pb-3">
-          {loading && !source.length && <p className="px-2 py-3 text-[11px] text-tx3">正在读取会话…</p>}
+          {loading && !source.length && <p className="px-2 py-3 text-[11px] text-tx3">{tr("正在读取会话…")}</p>}
           {!loading && !filtered.length && (
             <p className="px-2 py-3 text-[11px] text-tx3">
-              {query ? "没有匹配的会话" : tab === "archived" ? "暂无已归档会话" : "还没有会话，点上方新建任务"}
+              {query ? tr("没有匹配的会话") : tab === "archived" ? tr("暂无已归档会话") : tr("还没有会话，点上方新建任务")}
             </p>
           )}
           {folders.map((f) => (
@@ -372,59 +365,57 @@ export function SessionSidebar() {
               collapsed={Boolean(collapsed[f.id])}
               onToggle={() => setCollapsed((c) => ({ ...c, [f.id]: !c[f.id] }))}
               activeRunId={activeRunId}
-              onSelect={openRun}
+              highlighted={draftFolderId === f.id || Boolean(groups.byFolder.get(f.id)?.some((run) => run.id === activeRunId))}
+              onCreateTask={() => createTask(f.id)}
+              onSelect={(runId) => {
+                openRun(runId);
+                setMobileSidebarOpen(false);
+              }}
               onRunContext={(run, e) => setMenu({ x: e.clientX, y: e.clientY, actions: runActions(run) })}
               onFolderContext={(folder, e) => setMenu({ x: e.clientX, y: e.clientY, actions: folderActions(folder) })}
             />
           ))}
-          {groups.loose.length > 0 && (
+          {(groups.loose.length > 0 || (folders.length > 0 && tab === "active" && !query.trim())) && (
             <FolderGroup
               folder={null}
               runs={groups.loose}
               collapsed={Boolean(collapsed.__loose)}
               onToggle={() => setCollapsed((c) => ({ ...c, __loose: !c.__loose }))}
               activeRunId={activeRunId}
-              onSelect={openRun}
+              highlighted={groups.loose.some((run) => run.id === activeRunId)}
+              onSelect={(runId) => {
+                openRun(runId);
+                setMobileSidebarOpen(false);
+              }}
               onRunContext={(run, e) => setMenu({ x: e.clientX, y: e.clientY, actions: runActions(run) })}
             />
           )}
         </div>
       </DndContext>
 
-      <div className="flex items-center gap-1 border-t border-line p-2">
-        <div className="min-w-0 flex-1 pl-1">
-          <b className="block truncate text-[11.5px] font-medium">{user || "未登录"}</b>
-          <span className="text-[10px] text-tx3">会话 30 天</span>
-        </div>
-        <IconButton label="切换主题 ⌘J" onClick={toggleTheme}>
-          {theme === "dark" ? <Moon size={14} strokeWidth={1.7} /> : <Sun size={14} strokeWidth={1.7} />}
-        </IconButton>
-        <IconButton label="退出登录" onClick={logout}>
-          <LogOut size={14} strokeWidth={1.7} />
-        </IconButton>
-      </div>
-
+      {!mobileSidebarOpen && (
       <div
         role="separator"
         aria-orientation="vertical"
-        aria-label="调整会话栏宽度"
+        aria-label={tr("调整会话栏宽度")}
         onPointerDown={startResize}
         className="absolute -right-1 top-0 h-full w-2 cursor-col-resize"
       />
+      )}
 
-      {menu && <ContextMenu x={menu.x} y={menu.y} actions={menu.actions} onClose={() => setMenu(null)} />}
+      {menu && <ContextMenu x={menu.x} y={menu.y} actions={menu.actions.filter((action) => !mobileSidebarOpen || action.key !== "pane")} onClose={() => setMenu(null)} />}
 
       <Dialog
         open={Boolean(renaming)}
         onClose={() => setRenaming(null)}
-        title={renaming?.kind === "folder" ? "重命名目录" : "重命名会话"}
+        title={renaming?.kind === "folder" ? tr("重命名目录") : tr("重命名会话")}
         footer={
           <>
             <button type="button" className="h-7 rounded-[7px] border border-line-strong px-3 text-[11.5px] text-tx2" onClick={() => setRenaming(null)}>
-              取消
+              {tr("取消")}
             </button>
             <button type="button" className="h-7 rounded-[7px] bg-accent px-3 text-[11.5px] font-medium text-[#0b0c16]" onClick={commitRename}>
-              保存
+              {tr("保存")}
             </button>
           </>
         }
@@ -443,15 +434,15 @@ export function SessionSidebar() {
       <Dialog
         open={folderDialog}
         onClose={() => setFolderDialog(false)}
-        title="新建目录"
-        description="目录用于归类会话，可拖拽移动。"
+        title={tr("新建目录")}
+        description={tr("目录用于归类会话，可拖拽移动。")}
         footer={
           <>
             <button type="button" className="h-7 rounded-[7px] border border-line-strong px-3 text-[11.5px] text-tx2" onClick={() => setFolderDialog(false)}>
-              取消
+              {tr("取消")}
             </button>
             <button type="button" className="h-7 rounded-[7px] bg-accent px-3 text-[11.5px] font-medium text-[#0b0c16]" onClick={submitFolder}>
-              创建
+              {tr("创建")}
             </button>
           </>
         }
@@ -459,7 +450,7 @@ export function SessionSidebar() {
         <Input
           autoFocus
           value={folderName}
-          placeholder="目录名称"
+          placeholder={tr("目录名称")}
           onChange={(e) => setFolderName(e.target.value)}
           onKeyDown={(e) => {
             if (e.key === "Enter") submitFolder();

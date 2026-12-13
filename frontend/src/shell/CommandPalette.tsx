@@ -1,36 +1,23 @@
+import { tr } from "@/i18n";
 import { useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import { Command } from "cmdk";
 import {
-  House,
+  type LucideIcon,
   MessagesSquare,
-  FolderOpen,
-  KeyRound,
-  FileText,
-  CircleCheck,
-  Mail,
-  Settings,
+  Languages,
   SunMoon,
   Search,
   MonitorPlay,
   RefreshCw,
   Plus,
 } from "lucide-react";
-import { useUi, type ViewName } from "@/stores/ui";
+import { useUi } from "@/stores/ui";
+import { bilingual, toggleLocale } from "@/i18n/locale";
+import { viewNames, views } from "./navigation";
 import { get } from "@/lib/api";
 import { toast } from "@/stores/toast";
 import type { RunMeta } from "@/lib/types";
-
-const VIEWS: Array<{ view: ViewName; label: string; icon: typeof House }> = [
-  { view: "home", label: "首页", icon: House },
-  { view: "chat", label: "工作台", icon: MessagesSquare },
-  { view: "space", label: "工作空间", icon: FolderOpen },
-  { view: "vault", label: "保险库", icon: KeyRound },
-  { view: "docs", label: "文档管理", icon: FileText },
-  { view: "review", label: "待审核", icon: CircleCheck },
-  { view: "mail", label: "邮箱管理", icon: Mail },
-  { view: "settings", label: "系统设置", icon: Settings },
-];
 
 export function CommandPalette() {
   const open = useUi((s) => s.paletteOpen);
@@ -84,9 +71,9 @@ export function CommandPalette() {
       const data = await (await import("@/lib/api")).post<{ latest_version?: string; update_available?: boolean }>(
         "/api/system/app/check-update"
       );
-      toast(data.update_available ? `发现新版本 ${data.latest_version ?? ""}` : "已是最新版本");
+      toast(data.update_available ? tr("发现新版本 {0}", data.latest_version ?? "") : tr("已是最新版本"));
     } catch {
-      toast("检查更新失败", true);
+      toast(tr("检查更新失败"), true);
     }
   };
 
@@ -98,7 +85,7 @@ export function CommandPalette() {
       }}
     >
       <Command
-        label="命令面板"
+        label={tr("命令面板")}
         shouldFilter={!query}
         className="w-[min(520px,92vw)] overflow-hidden rounded-xl border border-line-strong bg-elev shadow-[0_30px_70px_-28px_rgba(0,0,0,.9)]"
       >
@@ -108,45 +95,46 @@ export function CommandPalette() {
             autoFocus
             value={query}
             onValueChange={setQuery}
-            placeholder="搜索命令或会话…"
+            placeholder={tr("搜索命令或会话…")}
             className="h-6 w-full bg-transparent text-[12.5px] text-tx outline-none placeholder:text-tx3"
           />
-          <kbd className="rounded border border-line-strong px-1.5 py-0.5 font-mono text-[10px] text-tx3">Esc</kbd>
+          <button type="button" onClick={() => setOpen(false)} className="rounded border border-line-strong px-1.5 py-0.5 font-mono text-[10px] text-tx3 hover:text-tx">Esc</button>
         </div>
-        <Command.List className="max-h-[52vh] overflow-auto p-1.5">
-          <Command.Empty className="px-3 py-6 text-center text-[11px] text-tx3">没有匹配结果</Command.Empty>
+        <Command.List className="max-h-[64vh] overflow-auto p-1.5">
+          <Command.Empty className="px-3 py-6 text-center text-[11px] text-tx3">{tr("没有匹配结果")}</Command.Empty>
 
-          <Command.Group heading="操作" className="[&_[cmdk-group-heading]]:px-2 [&_[cmdk-group-heading]]:py-1 [&_[cmdk-group-heading]]:text-[9.5px] [&_[cmdk-group-heading]]:uppercase [&_[cmdk-group-heading]]:tracking-[.05em] [&_[cmdk-group-heading]]:text-tx3">
-            <Item icon={Plus} label="新建任务" hint="⌘N" onSelect={() => run(() => openRun(""))} />
-            <Item icon={SunMoon} label="切换主题" hint="⌘J" onSelect={() => run(toggleTheme)} />
+          <Command.Group heading={tr("操作")} className="[&_[cmdk-group-heading]]:px-2 [&_[cmdk-group-heading]]:py-1 [&_[cmdk-group-heading]]:text-[9.5px] [&_[cmdk-group-heading]]:uppercase [&_[cmdk-group-heading]]:tracking-[.05em] [&_[cmdk-group-heading]]:text-tx3">
+            <Item icon={Plus} label={tr("新建任务")} hint="⌘N" onSelect={() => run(() => openRun(""))} />
+            <Item icon={SunMoon} label={tr("切换主题")} hint="⌘J" onSelect={() => run(toggleTheme)} />
+            <Item icon={Languages} label={bilingual("切换到 English", "Switch to 简体中文")} onSelect={() => run(toggleLocale)} />
             <Item
               icon={Search}
-              label="会话内查找"
+              label={tr("会话内查找")}
               hint="⌘F"
               onSelect={() =>
                 run(() => {
                   setView("chat");
-                  window.dispatchEvent(new CustomEvent("jh:find"));
+                  useUi.getState().setFindPane("main");
                 })
               }
             />
-            <Item icon={MonitorPlay} label="打开实时画面" onSelect={() => run(() => setStageOpen(true))} />
-            <Item icon={RefreshCw} label="检查版本更新" onSelect={() => run(checkUpdate)} />
+            <Item icon={MonitorPlay} label={tr("打开实时画面")} onSelect={() => run(() => setStageOpen(true))} />
+            <Item icon={RefreshCw} label={tr("检查版本更新")} onSelect={() => run(checkUpdate)} />
           </Command.Group>
 
-          <Command.Group heading="前往" className="[&_[cmdk-group-heading]]:px-2 [&_[cmdk-group-heading]]:py-1 [&_[cmdk-group-heading]]:text-[9.5px] [&_[cmdk-group-heading]]:uppercase [&_[cmdk-group-heading]]:tracking-[.05em] [&_[cmdk-group-heading]]:text-tx3">
-            {VIEWS.map((v) => (
-              <Item key={v.view} icon={v.icon} label={v.label} onSelect={() => run(() => setView(v.view))} />
+          <Command.Group heading={tr("前往")} className="[&_[cmdk-group-heading]]:px-2 [&_[cmdk-group-heading]]:py-1 [&_[cmdk-group-heading]]:text-[9.5px] [&_[cmdk-group-heading]]:uppercase [&_[cmdk-group-heading]]:tracking-[.05em] [&_[cmdk-group-heading]]:text-tx3">
+            {viewNames.map((name) => (
+              <Item key={name} icon={views[name].icon} label={views[name].label()} onSelect={() => run(() => setView(name))} />
             ))}
           </Command.Group>
 
           {results.length > 0 && (
-            <Command.Group heading="会话" className="[&_[cmdk-group-heading]]:px-2 [&_[cmdk-group-heading]]:py-1 [&_[cmdk-group-heading]]:text-[9.5px] [&_[cmdk-group-heading]]:uppercase [&_[cmdk-group-heading]]:tracking-[.05em] [&_[cmdk-group-heading]]:text-tx3">
+            <Command.Group heading={tr("会话")} className="[&_[cmdk-group-heading]]:px-2 [&_[cmdk-group-heading]]:py-1 [&_[cmdk-group-heading]]:text-[9.5px] [&_[cmdk-group-heading]]:uppercase [&_[cmdk-group-heading]]:tracking-[.05em] [&_[cmdk-group-heading]]:text-tx3">
               {results.map((r) => (
                 <Item
                   key={r.id}
                   icon={MessagesSquare}
-                  label={r.title || "未命名任务"}
+                  label={r.title || tr("未命名任务")}
                   hint={r.id.slice(0, 12)}
                   onSelect={() => run(() => openRun(r.id))}
                 />
@@ -166,7 +154,7 @@ function Item({
   hint,
   onSelect,
 }: {
-  icon: typeof House;
+  icon: LucideIcon;
   label: string;
   hint?: string;
   onSelect: () => void;

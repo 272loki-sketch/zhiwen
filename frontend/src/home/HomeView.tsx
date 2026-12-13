@@ -1,3 +1,4 @@
+import { tr } from "@/i18n";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Activity,
@@ -5,8 +6,8 @@ import {
   FileText,
   KeyRound,
   RefreshCw,
+  ArrowUpCircle,
   ShieldCheck,
-  TriangleAlert,
 } from "lucide-react";
 import { Button, EmptyState, Panel, Pill } from "@/components/ui/primitives";
 import { useUi } from "@/stores/ui";
@@ -80,8 +81,8 @@ function PendingRow({ item, onOpen }: { item: Prompt; onOpen: () => void }) {
       onClick={onOpen}
       className="flex w-full items-center gap-2 border-b border-line px-0 py-1.5 text-left last:border-0 hover:bg-accent/6"
     >
-      <Pill tone={tone}>{item.kind === "credential" ? "凭据" : "文档"}</Pill>
-      <span className="min-w-0 flex-1 truncate text-[10.5px] text-tx2">{item.title || item.site || "未命名提案"}</span>
+      <Pill tone={tone}>{item.kind === "credential" ? tr("凭据") : tr("文档")}</Pill>
+      <span className="min-w-0 flex-1 truncate text-[10.5px] text-tx2">{item.title || item.site || tr("未命名提案")}</span>
       <span className="flex-none font-mono text-[9.5px] text-tx3">{fmtRelative(item.created_at)}</span>
     </button>
   );
@@ -92,6 +93,8 @@ export function HomeView() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const setView = useUi((s) => s.setView);
+  const openRun = useUi((s) => s.openRun);
+  const setSettingsTab = useUi((s) => s.setSettingsTab);
 
   const refresh = useCallback(async () => {
     setLoading(true);
@@ -114,7 +117,7 @@ export function HomeView() {
         fetchedAt: Date.now(),
       });
     } catch (err) {
-      setError(err instanceof Error ? err.message : "状态读取失败");
+      setError(err instanceof Error ? err.message : tr("状态读取失败"));
     } finally {
       setLoading(false);
     }
@@ -139,16 +142,16 @@ export function HomeView() {
       <div className="mx-auto flex w-full max-w-[1180px] flex-col gap-3 px-5 py-4">
         <header className="flex flex-wrap items-end gap-3">
           <div>
-            <h2 className="text-[17px] font-semibold tracking-tight">首页</h2>
-            <p className="mt-0.5 text-[11px] text-tx3">本地工作台、自动化环境与知识库状态一览。</p>
+            <h2 className="text-[17px] font-semibold tracking-tight">{tr("首页")}</h2>
+            <p className="mt-0.5 text-[11px] text-tx3">{tr("本地工作台、自动化环境与知识库状态一览。")}</p>
           </div>
           <span className="flex-1" />
           {data.fetchedAt > 0 && (
-            <span className="font-mono text-[9.5px] text-tx3">更新于 {fmtRelative(data.fetchedAt / 1000)}</span>
+            <span className="font-mono text-[9.5px] text-tx3">{tr("更新于")} {fmtRelative(data.fetchedAt / 1000)}</span>
           )}
           <Button size="sm" onClick={() => void refresh()} disabled={loading}>
             <RefreshCw size={14} strokeWidth={1.7} className={loading ? "animate-spin" : undefined} />
-            {loading ? "刷新中" : "刷新状态"}
+            {loading ? tr("刷新中") : tr("刷新状态")}
           </Button>
         </header>
 
@@ -164,54 +167,54 @@ export function HomeView() {
           </span>
           <div className="min-w-0 flex-1">
             <b className="text-[12.5px]">
-              {lights ? (allHealthy ? "核心服务正常" : "部分服务需要留意") : loading ? "正在读取运行状态…" : "状态未知"}
+              {lights ? (allHealthy ? tr("核心服务正常") : tr("部分服务需要留意")) : loading ? tr("正在读取运行状态…") : tr("状态未知")}
             </b>
             <p className="mt-0.5 truncate text-[10.5px] text-tx3">
               {lights
-                ? `沙盒${lights.sandbox.ok ? "在线" : "离线"} · 网关${lights.gateway.ok ? "在线" : "离线"} · Camoufox ${lights.camoufox.label}`
-                : "正在检测工作台、沙盒与网关"}
+                ? tr("沙盒{0} · 网关{1} · Camoufox {2}", lights.sandbox.ok ? tr("在线") : tr("离线"), lights.gateway.ok ? tr("在线") : tr("离线"), lights.camoufox.label)
+                : tr("正在检测工作台、沙盒与网关")}
             </p>
           </div>
-          <Pill tone={allHealthy ? "ok" : "warn"}>{allHealthy ? "运行正常" : "待检查"}</Pill>
+          <Pill tone={allHealthy ? "ok" : "warn"}>{allHealthy ? tr("运行正常") : tr("待检查")}</Pill>
         </div>
 
         <div className="grid grid-cols-2 gap-2 lg:grid-cols-4">
           <MetricCard
-            label="运行中任务"
+            label={tr("运行中任务")}
             value={counts ? String(counts.runs_active) : "—"}
-            note={counts ? `今日 ${counts.runs_today} 个` : undefined}
+            note={counts ? tr("今日 {0} 个", counts.runs_today) : undefined}
           />
           <MetricCard
-            label="待审核"
+            label={tr("待审核")}
             value={counts ? String(counts.pending_approvals) : "—"}
-            note="Agent 提交的建议等你确认"
+            note={tr("jinghong 提交的建议等你确认")}
             tone="amber"
           />
           <MetricCard
-            label="知识库"
+            label={tr("知识库")}
             value={counts ? String(counts.documents) : "—"}
-            note={counts ? `凭据 ${counts.vault_entries} 条 · ${counts.vault_sites} 个站点` : undefined}
+            note={counts ? tr("文档 {0} 篇 · 凭据 {1} 条 · {2} 站点", counts.documents, counts.vault_entries, counts.vault_sites) : undefined}
             tone="accent"
           />
-          <MetricCard label="累计任务" value={counts ? String(counts.runs_total) : "—"} note="本地保存的运行记录" />
+          <MetricCard label={tr("累计任务")} value={counts ? String(counts.runs_total) : "—"} note={tr("本地保存的运行记录")} />
         </div>
 
         <div className="grid items-start gap-2.5 lg:grid-cols-[1.25fr_1fr]">
           <div className="flex flex-col gap-2.5">
-            <Panel title="系统与运行环境" extra={data.version ? `v${data.version.replace(/^v/, "")}` : "—"}>
+            <Panel title={tr("系统与运行环境")} extra={data.version ? `v${data.version.replace(/^v/, "")}` : "—"}>
               {lights ? (
                 <>
-                  <HealthRow ok={lights.app.ok} name="工作台服务" detail={lights.app.label} />
-                  <HealthRow ok={lights.sandbox.ok} name="自动化沙盒" detail={lights.sandbox.label} />
-                  <HealthRow ok={lights.gateway.ok} name="代理网关" detail={lights.gateway.label} />
+                  <HealthRow ok={lights.app.ok} name={tr("工作台服务")} detail={lights.app.label} />
+                  <HealthRow ok={lights.sandbox.ok} name={tr("自动化沙盒")} detail={lights.sandbox.label} />
+                  <HealthRow ok={lights.gateway.ok} name={tr("代理网关")} detail={lights.gateway.label} />
                   <HealthRow ok={lights.camoufox.ok} name="Camoufox" detail={lights.camoufox.label} />
                 </>
               ) : (
-                <div className="py-3 text-[10.5px] text-tx3">正在检测…</div>
+                <div className="py-3 text-[10.5px] text-tx3">{tr("正在检测…")}</div>
               )}
             </Panel>
 
-            <Panel title="待处理" extra={`${counts?.pending_approvals ?? data.pending.length} 条待审核`}>
+            <Panel title={tr("待处理")} extra={tr("{0} 条待审核", counts?.pending_approvals ?? data.pending.length)}>
               {data.pending.length ? (
                 data.pending.map((item) => (
                   <PendingRow key={item.id} item={item} onOpen={() => setView("review")} />
@@ -219,42 +222,42 @@ export function HomeView() {
               ) : (
                 <div className="flex items-center gap-2 py-2 text-[10.5px] text-tx3">
                   <CheckCircle2 size={14} strokeWidth={1.7} className="text-teal" />
-                  暂无待审核提案
+                  {tr("暂无待审核提案")}
                 </div>
               )}
             </Panel>
           </div>
 
           <div className="flex flex-col gap-2.5">
-            <Panel title="快捷入口" extra="常用">
-              <div className="grid grid-cols-2 gap-1.5">
-                <Button size="sm" onClick={() => setView("chat")}>
+            <Panel title={tr("快捷入口")} extra={tr("常用")}>
+              <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,132px),1fr))] gap-1.5 sm:grid-cols-2">
+                <Button size="sm" onClick={() => openRun("")}>
                   <Activity size={13} strokeWidth={1.7} />
-                  新建任务
+                  {tr("新建任务")}
                 </Button>
                 <Button size="sm" onClick={() => setView("vault")}>
                   <KeyRound size={13} strokeWidth={1.7} />
-                  保险库
+                  {tr("保险库")}
                 </Button>
                 <Button size="sm" onClick={() => setView("docs")}>
                   <FileText size={13} strokeWidth={1.7} />
-                  文档管理
+                  {tr("文档管理")}
                 </Button>
-                <Button size="sm" onClick={() => setView("settings")}>
-                  <TriangleAlert size={13} strokeWidth={1.7} />
-                  检查更新
+                <Button size="sm" onClick={() => { setSettingsTab("runtimes"); setView("settings"); }}>
+                  <ArrowUpCircle size={13} strokeWidth={1.7} />
+                  {tr("检查更新")}
                 </Button>
               </div>
             </Panel>
 
-            <Panel title="本地运行信息" extra="部署环境">
+            <Panel title={tr("本地运行信息")} extra={tr("部署环境")}>
               <dl className="text-[10.5px]">
                 {[
-                  ["版本", data.version ? `v${data.version.replace(/^v/, "")}` : "—"],
-                  ["运行模式", data.mode || "overlay"],
-                  ["模型提供方", String(data.providers)],
-                  ["代理池", String(data.proxies)],
-                  ["邮箱账号", String(data.mailboxes)],
+                  [tr("版本"), data.version ? `v${data.version.replace(/^v/, "")}` : "—"],
+                  [tr("运行模式"), data.mode || "overlay"],
+                  [tr("模型提供方"), String(data.providers)],
+                  [tr("代理池"), String(data.proxies)],
+                  [tr("邮箱账号"), String(data.mailboxes)],
                 ].map(([k, v]) => (
                   <div key={k} className="flex items-center justify-between gap-3 py-1">
                     <dt className="text-tx3">{k}</dt>
@@ -267,9 +270,9 @@ export function HomeView() {
         </div>
 
         {!loading && !counts && !error && (
-          <EmptyState title="暂无统计数据" desc="后端未返回 overview 数据，请检查工作台服务是否正常。">
+          <EmptyState title={tr("暂无统计数据")} desc={tr("后端未返回 overview 数据，请检查工作台服务是否正常。")}>
             <Button size="sm" onClick={() => void refresh()}>
-              重试
+              {tr("重试")}
             </Button>
           </EmptyState>
         )}

@@ -1,4 +1,6 @@
-import { useCallback, useEffect, useState } from "react";
+import { tr } from "@/i18n";
+import { bilingual } from "@/i18n/locale";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Inbox,
   KeyRound,
@@ -28,7 +30,6 @@ import {
   deleteMaster,
   fetchMessages,
   importAccounts,
-  leaseAddress,
   loadAccounts,
   loadMasters,
   loadPrimeAccounts,
@@ -41,17 +42,17 @@ import {
   type PrimeAccount,
 } from "./mailApi";
 
-type MailTab = "accounts" | "pickup" | "icloud";
+type MailTab = "accounts" | "icloud";
 type SourceFilter = "all" | "microsoft" | "icloud";
 
 const PAGE = 60;
 
 function statusTone(row: MailAccountRow): { tone: "ok" | "warn" | "err"; text: string } {
   const boss = String(row.status ?? "").toLowerCase();
-  if (boss === "error" || boss === "failed") return { tone: "err", text: "失效" };
-  if (boss === "pending" || boss === "review") return { tone: "warn", text: "待检查" };
-  if (!row.has_token) return { tone: "warn", text: "缺少凭据" };
-  return { tone: "ok", text: "就绪" };
+  if (boss === "error" || boss === "failed") return { tone: "err", text: tr("失效") };
+  if (boss === "pending" || boss === "review") return { tone: "warn", text: tr("待检查") };
+  if (!row.has_token) return { tone: "warn", text: tr("缺少凭据") };
+  return { tone: "ok", text: tr("就绪") };
 }
 
 function MessageCard({ msg }: { msg: MailMessage }) {
@@ -60,10 +61,10 @@ function MessageCard({ msg }: { msg: MailMessage }) {
       <header className="flex items-start gap-2">
         <div className="min-w-0 flex-1">
           <div className="truncate text-[11.5px] font-medium text-tx" title={msg.subject}>
-            {msg.subject || "（无主题）"}
+            {msg.subject || tr("（无主题）")}
           </div>
           <div className="mt-0.5 truncate font-mono text-[9.5px] text-tx3">
-            {msg.from || "未知发件人"} · {msg.folder} · {fmtDay(msg.received_epoch)} {fmtTime(msg.received_epoch)}
+            {msg.from || tr("未知发件人")} · {msg.folder} · {fmtDay(msg.received_epoch)} {fmtTime(msg.received_epoch)}
           </div>
         </div>
         {msg.primary_code ? (
@@ -72,7 +73,7 @@ function MessageCard({ msg }: { msg: MailMessage }) {
             {msg.primary_code}
           </Pill>
         ) : (
-          <Pill tone="idle">无验证码</Pill>
+          <Pill tone="idle">{tr("无验证码")}</Pill>
         )}
       </header>
       {(msg.sanitized_body || msg.sanitized_preview) && (
@@ -121,9 +122,15 @@ export function MailView() {
   const [masterForm, setMasterForm] = useState({ email: "", app_password: "", imap_host: "imap.mail.me.com", imap_port: 993 });
 
   const [pickEmail, setPickEmail] = useState("");
-  const [leaseTarget, setLeaseTarget] = useState("");
   const [messages, setMessages] = useState<MailMessage[]>([]);
   const [pickBusy, setPickBusy] = useState(false);
+  const [pickError, setPickError] = useState("");
+  const pickupRequest = useRef(0);
+  const closePickup = useCallback(() => {
+    pickupRequest.current += 1;
+    setPickEmail("");
+    setMessages([]);
+  }, []);
   const { confirm, confirmNode } = useConfirm();
 
   const load = useCallback(async () => {
@@ -139,10 +146,14 @@ export function MailView() {
         }),
         loadMasters().catch(() => [] as ICloudMaster[]),
       ]);
+      if (offset > 0 && offset >= accounts.total) {
+        setOffset(Math.max(0, Math.ceil(accounts.total / PAGE) - 1) * PAGE);
+        return;
+      }
       setPayload(accounts);
       setMasters(masterList);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "邮箱账号读取失败");
+      setError(err instanceof Error ? err.message : tr("邮箱账号读取失败"));
     } finally {
       setLoading(false);
     }
@@ -157,7 +168,7 @@ export function MailView() {
     if (tab !== "icloud" || prime.length) return;
     void loadPrimeAccounts()
       .then(setPrime)
-      .catch((err: unknown) => toast(err instanceof Error ? err.message : "iCloud Prime 读取失败", true));
+      .catch((err: unknown) => toast(err instanceof Error ? err.message : tr("iCloud Prime 读取失败"), true));
   }, [tab, prime.length]);
 
   const rows = payload?.accounts ?? [];
@@ -167,20 +178,20 @@ export function MailView() {
 
   async function doImport() {
     if (!importText.trim()) {
-      toast("先粘贴要导入的账号", true);
+      toast(tr("先粘贴要导入的账号"), true);
       return;
     }
     setImporting(true);
     try {
       const res = await importAccounts(importText, importKind, importMaster);
       const invalid = res.invalid_lines?.length ?? 0;
-      toast(`已导入 ${res.imported ?? 0} 个账号${invalid ? `，${invalid} 行无法识别` : ""}`);
+      toast(tr("已导入 {0} 个账号{1}", res.imported ?? 0, invalid ? tr("，{0} 行无法识别", invalid) : ""));
       setImportOpen(false);
       setImportText("");
       setOffset(0);
       await load();
     } catch (err) {
-      toast(err instanceof Error ? err.message : "导入失败", true);
+      toast(err instanceof Error ? err.message : tr("导入失败"), true);
     } finally {
       setImporting(false);
     }
@@ -188,102 +199,86 @@ export function MailView() {
 
   async function doSaveMaster() {
     if (!masterForm.email.trim()) {
-      toast("请填写主账号邮箱", true);
+      toast(tr("请填写主账号邮箱"), true);
       return;
     }
     try {
       await saveMaster(masterForm);
-      toast("主账号已保存");
+      toast(tr("主账号已保存"));
       setMasterOpen(false);
       setMasterForm({ email: "", app_password: "", imap_host: "imap.mail.me.com", imap_port: 993 });
       await load();
     } catch (err) {
-      toast(err instanceof Error ? err.message : "保存失败", true);
+      toast(err instanceof Error ? err.message : tr("保存失败"), true);
     }
   }
 
   async function doDelete(row: MailAccountRow) {
     const ok = await confirm({
-      title: `删除 ${row.email}？`,
-      text: "账号及其凭据会从本地缓存移除，无法撤销。",
-      okText: "删除",
+      title: tr("删除 {0}？", row.email),
+      text: tr("账号及其凭据会从本地缓存移除，无法撤销。"),
+      okText: tr("删除"),
       tone: "danger",
     });
     if (!ok) return;
     try {
       await deleteAccount(row.email);
-      toast("已删除");
+      toast(tr("已删除"));
       await load();
     } catch (err) {
-      toast(err instanceof Error ? err.message : "删除失败", true);
+      toast(err instanceof Error ? err.message : tr("删除失败"), true);
     }
   }
 
   async function doDeleteMaster(email: string) {
     const ok = await confirm({
-      title: `删除主账号 ${email}？`,
-      text: "绑定在该主账号下的别名将失去应用专用密码，取件会失败。",
-      okText: "删除",
+      title: tr("删除主账号 {0}？", email),
+      text: tr("绑定在该主账号下的别名将失去应用专用密码，取件会失败。"),
+      okText: tr("删除"),
       tone: "danger",
     });
     if (!ok) return;
     try {
       await deleteMaster(email);
-      toast("已删除");
+      toast(tr("已删除"));
       await load();
     } catch (err) {
-      toast(err instanceof Error ? err.message : "删除失败", true);
+      toast(err instanceof Error ? err.message : tr("删除失败"), true);
     }
   }
 
   async function doPickup(email: string) {
+    const request = ++pickupRequest.current;
     setPickEmail(email);
     setPickBusy(true);
+    setPickError("");
     setMessages([]);
     try {
-      setMessages(await fetchMessages(email, 10));
+      const next = await fetchMessages(email, 10);
+      if (request === pickupRequest.current) setMessages(next);
     } catch (err) {
-      toast(err instanceof Error ? err.message : "取件失败", true);
+      if (request === pickupRequest.current) setPickError(err instanceof Error ? err.message : tr("取件失败"));
     } finally {
-      setPickBusy(false);
-    }
-  }
-
-  async function doLease() {
-    try {
-      const res = await leaseAddress({
-        target_scope: "manual",
-        strategy: "cursor",
-        specific_email: leaseTarget.trim(),
-        provider: "any",
-      });
-      const email = res.email || res.address || res.leased || "";
-      toast(email ? `已租用 ${email}` : "已租用地址");
-      if (email) {
-        setPickEmail(email);
-        await doPickup(email);
-      }
-    } catch (err) {
-      toast(err instanceof Error ? err.message : "租用失败", true);
+      if (request === pickupRequest.current) setPickBusy(false);
     }
   }
 
   async function doSyncPrime(id: string) {
     try {
       const res = await syncPrime(id);
-      toast(`已同步 ${res.synced ?? res.count ?? 0} 个别名`);
+      toast(tr("已同步 {0} 个别名", res.synced ?? res.count ?? 0));
       await load();
     } catch (err) {
-      toast(err instanceof Error ? err.message : "同步失败", true);
+      toast(err instanceof Error ? err.message : tr("同步失败"), true);
     }
   }
 
   async function doCreateAlias(id: string) {
     try {
       const res = await createPrimeAlias(id, "jinghong");
-      toast(res.alias || res.email ? `已创建 ${res.alias ?? res.email}` : "已创建别名");
+      toast(res.alias || res.email ? tr("已创建 {0}", res.alias ?? res.email) : tr("已创建别名"));
     } catch (err) {
-      toast(err instanceof Error ? err.message : "创建失败", true);
+      toast(err instanceof Error ? err.message : tr("创建失败"), true);
     }
   }
 
@@ -292,24 +287,26 @@ export function MailView() {
       <div className="mx-auto flex w-full max-w-[1180px] flex-col gap-3 px-5 py-4">
         <header className="flex flex-wrap items-end gap-3">
           <div>
-            <h2 className="text-[17px] font-semibold tracking-tight">邮箱管理</h2>
+            <h2 className="text-[17px] font-semibold tracking-tight">{tr("邮箱管理")}</h2>
             <p className="mt-0.5 text-[11px] text-tx3">
-              Microsoft Graph 与 iCloud / Prime 双引擎取件，验证码自动提取。
+              {tr("Microsoft Graph 与 iCloud / Prime 双引擎取件，验证码自动提取。")}
             </p>
           </div>
           <span className="flex-1" />
-          <Button size="sm" onClick={() => setImportOpen(true)}>
-            <Upload size={13} strokeWidth={1.7} />
-            导入账号
-          </Button>
-          <Button size="sm" onClick={() => setMasterOpen(true)}>
-            <Server size={13} strokeWidth={1.7} />
-            添加 iCloud 主账号
-          </Button>
-          <Button size="sm" onClick={() => void load()} disabled={loading}>
-            <RefreshCw size={13} strokeWidth={1.7} className={loading ? "animate-spin" : undefined} />
-            刷新
-          </Button>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <Button size="sm" onClick={() => setImportOpen(true)}>
+              <Upload size={13} strokeWidth={1.7} />
+              {tr("导入账号")}
+            </Button>
+            <Button size="sm" onClick={() => setMasterOpen(true)}>
+              <Server size={13} strokeWidth={1.7} />
+              {tr("添加 iCloud 主账号")}
+            </Button>
+            <Button size="sm" onClick={() => void load()} disabled={loading}>
+              <RefreshCw size={13} strokeWidth={1.7} className={loading ? "animate-spin" : undefined} />
+              {tr("刷新")}
+            </Button>
+          </div>
         </header>
 
         <div className="flex flex-wrap items-center gap-2">
@@ -317,14 +314,13 @@ export function MailView() {
             value={tab}
             onChange={(v) => setTab(v)}
             options={[
-              { value: "accounts", label: "账号池" },
-              { value: "pickup", label: "取件" },
-              { value: "icloud", label: "iCloud 主账号" },
+              { value: "accounts", label: tr("账号池") },
+              { value: "icloud", label: tr("iCloud 主账号") },
             ]}
           />
           <span className="flex-1" />
           <span className="font-mono text-[10px] text-tx3">
-            microsoft {counts.microsoft} · icloud {counts.icloud} · 共 {counts.total}
+            microsoft {counts.microsoft} · icloud {counts.icloud} {tr("· 共")} {counts.total}
           </span>
         </div>
 
@@ -344,7 +340,7 @@ export function MailView() {
                   setOffset(0);
                 }}
                 options={[
-                  { value: "all", label: "全部" },
+                  { value: "all", label: tr("全部") },
                   { value: "microsoft", label: "Microsoft" },
                   { value: "icloud", label: "iCloud" },
                 ]}
@@ -355,22 +351,23 @@ export function MailView() {
                   setSearch(e.target.value);
                   setOffset(0);
                 }}
-                placeholder="搜索邮箱 / 标签 / 主账号…"
+                placeholder={tr("搜索邮箱 / 标签 / 主账号…")}
                 className="max-w-[260px]"
-                aria-label="搜索邮箱账号"
+                aria-label={tr("搜索邮箱账号")}
               />
             </div>
 
+            <p className="text-[10px] text-tx3 min-[720px]:hidden">{tr("左右滑动查看邮箱状态和操作")}</p>
             <div className="overflow-auto rounded-[9px] border border-line bg-panel">
               <table className="w-full min-w-[720px] table-fixed border-collapse text-left">
                 <thead>
                   <tr>
                     {[
-                      ["邮箱 / 标签", "34%"],
-                      ["类型", "10%"],
-                      ["状态", "10%"],
-                      ["主账号", "20%"],
-                      ["同步", "11%"],
+                      [tr("邮箱 / 标签"), "34%"],
+                      [tr("类型"), "10%"],
+                      [tr("状态"), "10%"],
+                      [tr("主账号"), "20%"],
+                      [tr("同步"), "11%"],
                       ["", "15%"],
                     ].map(([label, w]) => (
                       <th
@@ -413,11 +410,11 @@ export function MailView() {
                         </td>
                         <td className="px-2.5 py-2">
                           <div className="flex justify-end gap-0.5">
-                            <IconButton label={`取件 ${row.email}`} onClick={() => void doPickup(row.email)}>
+                            <IconButton label={tr("取件 {0}", row.email)} onClick={() => void doPickup(row.email)}>
                               <Inbox size={13} strokeWidth={1.7} />
                             </IconButton>
                             <IconButton
-                              label={`删除 ${row.email}`}
+                              label={tr("删除 {0}", row.email)}
                               onClick={() => void doDelete(row)}
                               className="hover:bg-danger/12 hover:text-danger"
                             >
@@ -432,14 +429,14 @@ export function MailView() {
                     <tr>
                       <td colSpan={6}>
                         {loading ? (
-                          <div className="py-8 text-center text-[11px] text-tx3">正在读取账号池…</div>
+                          <div className="py-8 text-center text-[11px] text-tx3">{tr("正在读取账号池…")}</div>
                         ) : (
                           <EmptyState
-                            title={search || source !== "all" ? "没有匹配的账号" : "账号池为空"}
-                            desc="导入 Microsoft OAuth2 记录或 iCloud 隐藏邮箱后即可取件。"
+                            title={search || source !== "all" ? tr("没有匹配的账号") : tr("账号池为空")}
+                            desc={tr("导入 Microsoft OAuth2 记录或 iCloud 隐藏邮箱后即可取件。")}
                           >
                             <Button size="sm" onClick={() => setImportOpen(true)}>
-                              导入账号
+                              {tr("导入账号")}
                             </Button>
                           </EmptyState>
                         )}
@@ -448,71 +445,25 @@ export function MailView() {
                   )}
                 </tbody>
               </table>
-              <div className="flex items-center gap-2 px-2.5 py-2 text-[9.5px] text-tx3">
+              <div className="flex flex-wrap items-center gap-2 px-2.5 py-2 text-[9.5px] text-tx3">
                 <span>
-                  显示 {offset + 1}–{pageEnd} / {total}
+                  {total ? tr("第 {0} / {1} 页 · {2}–{3} / {4}", Math.floor(offset / PAGE) + 1, Math.ceil(total / PAGE), offset + 1, pageEnd, total) : tr("共 0 条")}
                 </span>
                 <span className="flex-1" />
                 <Button size="sm" disabled={offset === 0} onClick={() => setOffset(Math.max(0, offset - PAGE))}>
-                  上一页
+                  {tr("上一页")}
                 </Button>
                 <Button size="sm" disabled={pageEnd >= total} onClick={() => setOffset(offset + PAGE)}>
-                  下一页
+                  {tr("下一页")}
                 </Button>
               </div>
-            </div>
-          </>
-        )}
-
-        {tab === "pickup" && (
-          <>
-            <Panel title="取件" extra="收件箱 + 垃圾箱，最近 10 封">
-              <div className="flex flex-wrap items-center gap-2">
-                <Input
-                  value={pickEmail}
-                  onChange={(e) => setPickEmail(e.target.value)}
-                  placeholder="输入邮箱地址，或从左侧账号池点收件箱图标"
-                  className="min-w-[220px] flex-1"
-                  aria-label="取件邮箱地址"
-                />
-                <Button size="sm" onClick={() => void doPickup(pickEmail)} disabled={!pickEmail || pickBusy}>
-                  <Inbox size={13} strokeWidth={1.7} />
-                  {pickBusy ? "读取中…" : "读取邮件"}
-                </Button>
-              </div>
-              <div className="mt-2 flex flex-wrap items-center gap-2">
-                <Input
-                  value={leaseTarget}
-                  onChange={(e) => setLeaseTarget(e.target.value)}
-                  placeholder="指定邮箱（留空按游标自动分配）"
-                  className="min-w-[200px] flex-1"
-                  aria-label="指定租用邮箱"
-                />
-                <Button size="sm" onClick={() => void doLease()}>
-                  <KeyRound size={13} strokeWidth={1.7} />
-                  租用一个地址
-                </Button>
-              </div>
-            </Panel>
-
-            <div className="flex flex-col gap-2">
-              {pickBusy && <div className="py-6 text-center text-[11px] text-tx3">正在连接邮箱服务…</div>}
-              {!pickBusy && !messages.length && (
-                <EmptyState
-                  title={pickEmail ? "没有读到邮件" : "选择要取件的邮箱"}
-                  desc={pickEmail ? "收件箱与垃圾箱中暂无最近邮件。" : "在上方输入邮箱，或从账号池点收件箱图标。"}
-                />
-              )}
-              {messages.map((msg) => (
-                <MessageCard key={`${msg.folder}:${msg.id}`} msg={msg} />
-              ))}
             </div>
           </>
         )}
 
         {tab === "icloud" && (
           <div className="grid items-start gap-2.5 lg:grid-cols-2">
-            <Panel title="iCloud 主账号" extra={`${masters.length} 个`}>
+            <Panel title={tr("iCloud 主账号")} extra={tr("{0} 个", masters.length)}>
               {masters.length ? (
                 masters.map((m) => (
                   <div key={m.email} className="flex items-center gap-2 border-b border-line py-1.5 last:border-0">
@@ -520,14 +471,14 @@ export function MailView() {
                       <div className="truncate font-mono text-[10.5px] text-tx">{m.email}</div>
                       <div className="text-[9.5px] text-tx3">
                         {m.imap_host || "imap.mail.me.com"}:{m.imap_port ?? 993} ·{" "}
-                        {m.has_app_password ? "已配置专用密码" : "缺少专用密码"}
+                        {m.has_app_password ? tr("已配置专用密码") : tr("缺少专用密码")}
                       </div>
                     </div>
                     <Pill tone={m.has_app_password ? "ok" : "warn"}>
-                      {m.has_app_password ? "就绪" : "待补全"}
+                      {m.has_app_password ? tr("就绪") : tr("待补全")}
                     </Pill>
                     <IconButton
-                      label={`删除主账号 ${m.email}`}
+                      label={tr("删除主账号 {0}", m.email)}
                       onClick={() => void doDeleteMaster(m.email)}
                       className="hover:bg-danger/12 hover:text-danger"
                     >
@@ -536,16 +487,16 @@ export function MailView() {
                   </div>
                 ))
               ) : (
-                <EmptyState title="尚未配置主账号" desc="添加 Apple 应用专用密码后可读取其名下所有隐藏邮箱别名。">
+                <EmptyState title={tr("尚未配置主账号")} desc={tr("添加 Apple 应用专用密码后可读取其名下所有隐藏邮箱别名。")}>
                   <Button size="sm" onClick={() => setMasterOpen(true)}>
                     <Plus size={13} strokeWidth={1.7} />
-                    添加主账号
+                    {tr("添加主账号")}
                   </Button>
                 </EmptyState>
               )}
             </Panel>
 
-            <Panel title="iCloud Prime 账号" extra={`${prime.length} 个`}>
+            <Panel title={tr("iCloud Prime 账号")} extra={tr("{0} 个", prime.length)}>
               {prime.length ? (
                 prime.map((p) => (
                   <div key={p.id} className="flex items-center gap-2 border-b border-line py-1.5 last:border-0">
@@ -553,22 +504,22 @@ export function MailView() {
                       <div className="truncate text-[11px] text-tx">{p.name || p.email || p.id}</div>
                       <div className="truncate font-mono text-[9.5px] text-tx3">{p.email}</div>
                     </div>
-                    <Pill tone={p.has_cookies ? "ok" : "warn"}>{p.has_cookies ? "已登录" : "无 Cookie"}</Pill>
+                    <Pill tone={p.has_cookies ? "ok" : "warn"}>{p.has_cookies ? tr("已登录") : tr("无 Cookie")}</Pill>
                     <Button size="sm" onClick={() => void doSyncPrime(p.id)}>
-                      同步
+                      {tr("同步")}
                     </Button>
                     <Button size="sm" onClick={() => void doCreateAlias(p.id)}>
-                      建别名
+                      {tr("建别名")}
                     </Button>
                   </div>
                 ))
               ) : (
                 <div className="py-3 text-[10.5px] text-tx3">
-                  未检测到 Prime 账号。该能力依赖外部 iCloud Prime 服务，未部署时此项为空属正常。
+                  {tr("未检测到 Prime 账号。该能力依赖外部 iCloud Prime 服务，未部署时此项为空属正常。")}
                 </div>
               )}
               {!!prime.length && (
-                <p className="mt-2 text-[9.5px] text-tx3">同步会把别名写入账号池，可在「账号池」中取件。</p>
+                <p className="mt-2 text-[9.5px] text-tx3">{tr("同步会把别名写入账号池，可在「账号池」中取件。")}</p>
               )}
             </Panel>
           </div>
@@ -576,18 +527,49 @@ export function MailView() {
       </div>
 
       <Dialog
+        open={Boolean(pickEmail)}
+        onClose={closePickup}
+        title={tr("取件 {0}", pickEmail)}
+        description={tr("收件箱 + 垃圾箱，最近 10 封")}
+        width={520}
+        footer={
+          <>
+            {pickError && !pickBusy && (
+              <Button size="sm" onClick={() => void doPickup(pickEmail)}>
+                <RefreshCw size={12} strokeWidth={1.7} />
+                {tr("重试")}
+              </Button>
+            )}
+            <Button size="sm" onClick={closePickup}>{bilingual("关闭", "Close")}</Button>
+          </>
+        }
+      >
+        <div className="mt-3 flex max-h-[55dvh] flex-col gap-2 overflow-y-auto" aria-busy={pickBusy}>
+          {pickBusy ? (
+            <p role="status" className="py-6 text-center text-[11px] text-tx3">{tr("正在连接邮箱服务…")}</p>
+          ) : pickError ? (
+            <p role="alert" className="break-words py-3 text-[11px] text-danger">{pickError}</p>
+          ) : messages.length ? (
+            messages.map((msg) => <MessageCard key={`${msg.folder}:${msg.id}`} msg={msg} />)
+          ) : (
+            <EmptyState title={tr("没有读到邮件")} desc={tr("收件箱与垃圾箱中暂无最近邮件。")} />
+          )}
+        </div>
+      </Dialog>
+
+      <Dialog
         open={importOpen}
         onClose={() => setImportOpen(false)}
-        title="导入邮箱账号"
-        description="每行一条。支持 Microsoft 4 段 / 3 段、iCloud Pickup URL、iCloud IMAP，以及 Maildesk JSON 数组。"
+        title={tr("导入邮箱账号")}
+        description={tr("每行一条。支持 Microsoft 4 段 / 3 段、iCloud Pickup URL、iCloud IMAP，以及 Maildesk JSON 数组。")}
         width={520}
         footer={
           <>
             <Button size="sm" onClick={() => setImportOpen(false)}>
-              取消
+              {tr("取消")}
             </Button>
             <Button size="sm" variant="primary" onClick={() => void doImport()} disabled={importing}>
-              {importing ? "导入中…" : "开始导入"}
+              {importing ? tr("导入中…") : tr("开始导入")}
             </Button>
           </>
         }
@@ -599,15 +581,15 @@ export function MailView() {
             onChange={(e) => setImportText(e.target.value)}
             placeholder={"email----password----client_id----refresh_token\nalias@icloud.com----https://.../api/pickup/<64hex>"}
             className="font-mono text-[10.5px]"
-            aria-label="导入内容"
+            aria-label={tr("导入内容")}
           />
           <div className="flex flex-wrap items-center gap-2">
-            <span className="text-[10px] text-tx3">默认类型</span>
+            <span className="text-[10px] text-tx3">{tr("默认类型")}</span>
             <Segment
               value={importKind}
               onChange={setImportKind}
               options={[
-                { value: "auto", label: "自动" },
+                { value: "auto", label: tr("自动") },
                 { value: "microsoft", label: "Microsoft" },
                 { value: "icloud", label: "iCloud" },
               ]}
@@ -616,10 +598,10 @@ export function MailView() {
               <select
                 value={importMaster}
                 onChange={(e) => setImportMaster(e.target.value)}
-                aria-label="绑定 iCloud 主账号"
+                aria-label={tr("绑定 iCloud 主账号")}
                 className="h-[26px] rounded-md border border-line-strong bg-bg px-2 text-[11px] text-tx2"
               >
-                <option value="">不绑定主账号</option>
+                <option value="">{tr("不绑定主账号")}</option>
                 {masters.map((m) => (
                   <option key={m.email} value={m.email}>
                     {m.email}
@@ -634,22 +616,22 @@ export function MailView() {
       <Dialog
         open={masterOpen}
         onClose={() => setMasterOpen(false)}
-        title="添加 iCloud 主账号"
-        description="使用 Apple 应用专用密码，可在 appleid.apple.com 生成。密码只保存在本机密文中。"
+        title={tr("添加 iCloud 主账号")}
+        description={tr("使用 Apple 应用专用密码，可在 appleid.apple.com 生成。密码只保存在本机密文中。")}
         footer={
           <>
             <Button size="sm" onClick={() => setMasterOpen(false)}>
-              取消
+              {tr("取消")}
             </Button>
             <Button size="sm" variant="primary" onClick={() => void doSaveMaster()}>
-              保存
+              {tr("保存")}
             </Button>
           </>
         }
       >
         <div className="mt-3 flex flex-col gap-2">
           <label className="flex flex-col gap-1 text-[10px] text-tx3">
-            主账号邮箱
+            {tr("主账号邮箱")}
             <Input
               value={masterForm.email}
               onChange={(e) => setMasterForm({ ...masterForm, email: e.target.value })}
@@ -657,7 +639,7 @@ export function MailView() {
             />
           </label>
           <label className="flex flex-col gap-1 text-[10px] text-tx3">
-            应用专用密码
+            {tr("应用专用密码")}
             <Input
               type="password"
               value={masterForm.app_password}
@@ -667,14 +649,14 @@ export function MailView() {
           </label>
           <div className="flex gap-2">
             <label className="flex flex-1 flex-col gap-1 text-[10px] text-tx3">
-              IMAP 主机
+              {tr("IMAP 主机")}
               <Input
                 value={masterForm.imap_host}
                 onChange={(e) => setMasterForm({ ...masterForm, imap_host: e.target.value })}
               />
             </label>
             <label className="flex w-[90px] flex-col gap-1 text-[10px] text-tx3">
-              端口
+              {tr("端口")}
               <Input
                 type="number"
                 value={masterForm.imap_port}

@@ -7,7 +7,24 @@ export function useGlobalHotkeys() {
   const setPaletteOpen = useUi((s) => s.setPaletteOpen);
 
   useEffect(() => {
+    const find = () => {
+      const ui = useUi.getState();
+      if (ui.view !== "chat" || ui.paletteOpen) return;
+      const pane = document.activeElement?.closest<HTMLElement>("[data-pane]");
+      ui.setFindPane(pane?.dataset.pane || "main");
+      pane?.querySelector<HTMLInputElement>("[type=search]")?.select();
+    };
     const onKey = (e: KeyboardEvent) => {
+      const ui = useUi.getState();
+      if (e.key === "Escape" && !e.defaultPrevented && !e.isComposing) {
+        if (ui.paletteOpen) ui.setPaletteOpen(false);
+        else if (ui.findPane) ui.setFindPane("");
+        else if (ui.stageOpen && document.fullscreenElement) void document.exitFullscreen();
+        else if (ui.stageOpen) ui.setStageOpen(false);
+        else return;
+        e.preventDefault();
+        return;
+      }
       const meta = e.metaKey || e.ctrlKey;
       if (!meta) return;
       const key = e.key.toLowerCase();
@@ -21,13 +38,17 @@ export function useGlobalHotkeys() {
         e.preventDefault();
         toggleTheme();
       } else if (key === "f") {
-        if (document.documentElement.dataset.view !== "chat") return;
+        if (ui.view !== "chat" || ui.paletteOpen) return;
         e.preventDefault();
         window.dispatchEvent(new CustomEvent("jh:find"));
       }
     };
     document.addEventListener("keydown", onKey);
-    return () => document.removeEventListener("keydown", onKey);
+    window.addEventListener("jh:find", find);
+    return () => {
+      document.removeEventListener("keydown", onKey);
+      window.removeEventListener("jh:find", find);
+    };
   }, [toggleSidebar, toggleTheme, setPaletteOpen]);
 }
 

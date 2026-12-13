@@ -38,7 +38,24 @@ export interface ToolCall {
   status: ToolStatus;
   startedAt?: number;
   endedAt?: number;
+  durationMs?: number;
+  repeatFailure?: boolean;
   step?: number;
+}
+
+export interface TurnStep {
+  id: string;
+  step?: number;
+  msgId?: string;
+  reasoning: string;
+  reasoningStreaming?: boolean;
+  reasoningStartedAt?: number;
+  reasoningDurationMs?: number;
+  text: string;
+  textStreaming?: boolean;
+  hasToolCalls?: boolean;
+  tools: ToolCall[];
+  ts: number;
 }
 
 export interface Turn {
@@ -47,15 +64,26 @@ export interface Turn {
   text: string;
   reasoning: string;
   tools: ToolCall[];
+  steps?: TurnStep[];
   hitl?: { reason: string; note: string; at: number };
-  proposal?: { kind: "credential" | "document"; proposalId: string; title: string; site: string };
+  reference?: ReferenceRef;
+  proposals?: { kind: "credential" | "document"; proposalId: string; title: string; site: string }[];
   status?: RunStatus;
   ts: number;
   streaming?: boolean;
 }
 
+export interface ReferenceRef {
+  requestId: string;
+  tool: string;
+  target: string;
+  label: string;
+  kind: string;
+}
+
 export interface Prompt {
   id: string;
+  run_id?: string;
   kind: string;
   title: string;
   site: string;

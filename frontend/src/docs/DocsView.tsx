@@ -1,3 +1,5 @@
+import { tr } from "@/i18n";
+import { getLocale } from "@/i18n/locale";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Download, FilePlus2, Pencil, RefreshCw, Search, Trash2 } from "lucide-react";
 import ReactMarkdown from "react-markdown";
@@ -25,7 +27,7 @@ interface EditorState {
   confidence: "low" | "medium" | "high";
 }
 
-const CONFIDENCE_LABEL: Record<string, string> = { low: "低", medium: "中", high: "高" };
+const CONFIDENCE_LABEL: Record<string, string> = { get low() { return tr("低"); }, get medium() { return tr("中"); }, get high() { return tr("高"); } };
 const CONFIDENCE_TONE: Record<string, "idle" | "ok" | "warn"> = { low: "idle", medium: "warn", high: "ok" };
 
 const emptyEditor = (): EditorState => ({
@@ -70,7 +72,7 @@ export function DocsView() {
       setSites(listOf<DocSite>(data, ["sites"]) || []);
       setSelectedId((cur) => (cur && list.some((d) => d.id === cur) ? cur : list[0]?.id ?? ""));
     } catch (err) {
-      setError(err instanceof ApiError ? err.detail : "文档列表读取失败");
+      setError(err instanceof ApiError ? err.detail : tr("文档列表读取失败"));
     } finally {
       setLoading(false);
     }
@@ -93,7 +95,7 @@ export function DocsView() {
         if (seq === reqSeq.current) setDetail(data?.document ?? null);
       })
       .catch((err) => {
-        if (seq === reqSeq.current) toast(err instanceof ApiError ? err.detail : "文档读取失败", true);
+        if (seq === reqSeq.current) toast(err instanceof ApiError ? err.detail : tr("文档读取失败"), true);
       })
       .finally(() => {
         if (seq === reqSeq.current) setDetailLoading(false);
@@ -109,7 +111,7 @@ export function DocsView() {
 
   const createFromTemplate = async () => {
     try {
-      const data = await get<{ template?: string }>("/api/documents/template");
+      const data = await get<{ template?: string }>(`/api/documents/template?lang=${encodeURIComponent(getLocale())}`);
       setEditor({ ...emptyEditor(), site: siteFilter, body_md: String(data?.template ?? "") });
     } catch {
       setEditor(emptyEditor());
@@ -134,7 +136,7 @@ export function DocsView() {
 
   const save = async () => {
     if (!editor) return;
-    if (!editor.title.trim()) return toast("请填写文档标题", true);
+    if (!editor.title.trim()) return toast(tr("请填写文档标题"), true);
     setSaving(true);
     try {
       const tags = editor.tags
@@ -151,19 +153,19 @@ export function DocsView() {
       };
       if (editor.id) {
         await patch(`/api/documents/${encodeURIComponent(editor.id)}`, body);
-        toast("文档已更新");
+        toast(tr("文档已更新"));
         setEditor(null);
         await load();
         setSelectedId(editor.id);
       } else {
         const data = await post<{ document?: DocEntry }>("/api/documents", body);
-        toast("文档已创建");
+        toast(tr("文档已创建"));
         setEditor(null);
         await load();
         if (data?.document?.id) setSelectedId(data.document.id);
       }
     } catch (err) {
-      toast(err instanceof ApiError ? err.detail : "保存失败", true);
+      toast(err instanceof ApiError ? err.detail : tr("保存失败"), true);
     } finally {
       setSaving(false);
     }
@@ -172,19 +174,19 @@ export function DocsView() {
   const remove = async () => {
     if (!detail) return;
     const ok = await confirm({
-      title: "删除这篇文档？",
-      text: `${detail.title}（v${detail.version}）将被永久删除，无法恢复。`,
-      okText: "删除",
+      title: tr("删除这篇文档？"),
+      text: tr("{0}（v{1}）将被永久删除，无法恢复。", detail.title, detail.version),
+      okText: tr("删除"),
     });
     if (!ok) return;
     try {
       await del(`/api/documents/${encodeURIComponent(detail.id)}`);
-      toast("已删除");
+      toast(tr("已删除"));
       setSelectedId("");
       setDetail(null);
       await load();
     } catch (err) {
-      toast(err instanceof ApiError ? err.detail : "删除失败", true);
+      toast(err instanceof ApiError ? err.detail : tr("删除失败"), true);
     }
   };
 
@@ -200,63 +202,65 @@ export function DocsView() {
   };
 
   return (
-    <div className="grid min-h-0 flex-1 grid-cols-[196px_minmax(0,1fr)] max-[980px]:grid-cols-1">
+    <div className="grid min-h-0 flex-1 grid-cols-[196px_minmax(0,1fr)] max-[980px]:grid-cols-1 max-[980px]:grid-rows-[auto_minmax(0,1fr)]">
       <aside
-        className="flex min-h-0 flex-col gap-2 overflow-auto border-r border-line bg-panel p-2.5 max-[980px]:flex-row max-[980px]:overflow-x-auto max-[980px]:border-r-0 max-[980px]:border-b"
-        aria-label="文档站点"
+        className="flex min-h-0 flex-col gap-2 overflow-auto border-r border-line bg-panel p-2.5 max-[980px]:overflow-visible max-[980px]:border-r-0 max-[980px]:border-b"
+        aria-label={tr("文档站点")}
       >
-        <label className="flex h-[27px] items-center gap-1.5 rounded-md border border-line bg-panel2 px-2 text-tx3">
+        <label className="flex h-[27px] w-full flex-none items-center gap-1.5 rounded-md border border-line bg-panel2 px-2 text-tx3">
           <Search size={13} strokeWidth={1.7} />
           <input
             className="min-w-0 flex-1 bg-transparent text-[11.5px] text-tx outline-none placeholder:text-tx3"
-            placeholder="搜索站点"
+            placeholder={tr("搜索站点")}
             value={siteQuery}
             onChange={(e) => setSiteQuery(e.target.value)}
-            aria-label="搜索文档站点"
+            aria-label={tr("搜索文档站点")}
           />
         </label>
-        <button
-          type="button"
-          onClick={() => setSiteFilter("")}
-          className={`flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left transition-colors hover:bg-accent/8 ${siteFilter ? "" : "bg-accent/13"}`}
-        >
-          <span className="grid h-[19px] w-[19px] flex-none place-items-center rounded-[5px] border border-line bg-elev text-[9px] text-tx2">全</span>
-          <span className="min-w-0 flex-1">
-            <b className="block truncate text-[11px] font-medium">全部文档</b>
-            <small className="text-[9.5px] text-tx3">{total || docs.length} 篇</small>
-          </span>
-        </button>
-        {filteredSites.map((s) => (
+        <div className="flex min-h-0 flex-col gap-1.5 max-[980px]:flex-row max-[980px]:items-center max-[980px]:overflow-x-auto max-[980px]:pb-0.5">
           <button
-            key={s.site}
             type="button"
-            onClick={() => setSiteFilter(s.site === siteFilter ? "" : s.site)}
-            className={`flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left transition-colors hover:bg-accent/8 ${siteFilter === s.site ? "bg-accent/13" : ""}`}
-            title={s.site || "未标站点"}
+            onClick={() => setSiteFilter("")}
+            className={`flex w-full flex-none items-center gap-2 rounded-md px-2 py-1.5 text-left transition-colors hover:bg-accent/8 max-[980px]:w-auto ${siteFilter ? "" : "bg-accent/13"}`}
           >
-            <span className="grid h-[19px] w-[19px] flex-none place-items-center rounded-[5px] border border-line bg-elev text-[9px] text-tx2">
-              {siteInitial(s.site)}
-            </span>
+            <span className="grid h-[19px] w-[19px] flex-none place-items-center rounded-[5px] border border-line bg-elev text-[9px] text-tx2">{tr("全")}</span>
             <span className="min-w-0 flex-1">
-              <b className="block truncate text-[11px] font-medium">{s.site || "未标站点"}</b>
-              <small className="text-[9.5px] text-tx3">{s.count} 篇</small>
+              <b className="block truncate text-[11px] font-medium">{tr("全部文档")}</b>
+              <small className="text-[9.5px] text-tx3">{tr("{0} 篇", total || docs.length)}</small>
             </span>
           </button>
-        ))}
+          {filteredSites.map((s) => (
+            <button
+              key={s.site}
+              type="button"
+              onClick={() => setSiteFilter(s.site === siteFilter ? "" : s.site)}
+              className={`flex w-full flex-none items-center gap-2 rounded-md px-2 py-1.5 text-left transition-colors hover:bg-accent/8 max-[980px]:w-auto ${siteFilter === s.site ? "bg-accent/13" : ""}`}
+              title={s.site || tr("未标站点")}
+            >
+              <span className="grid h-[19px] w-[19px] flex-none place-items-center rounded-[5px] border border-line bg-elev text-[9px] text-tx2">
+                {siteInitial(s.site)}
+              </span>
+              <span className="min-w-0 flex-1">
+                <b className="block truncate text-[11px] font-medium">{s.site || tr("未标站点")}</b>
+                <small className="text-[9.5px] text-tx3">{tr("{0} 篇", s.count)}</small>
+              </span>
+            </button>
+          ))}
+        </div>
       </aside>
 
       <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-hidden p-4 max-[720px]:p-3">
         <div className="flex flex-wrap items-end gap-2.5">
           <div className="min-w-0">
-            <h2 className="text-[17px] font-semibold tracking-[-.01em]">文档管理</h2>
-            <p className="mt-0.5 text-[11px] text-tx3">站点研究结果统一为 Markdown，可引用保险库凭据。</p>
+            <h2 className="text-[17px] font-semibold tracking-[-.01em]">{tr("文档管理")}</h2>
+            <p className="mt-0.5 text-[11px] text-tx3">{tr("站点研究结果统一为 Markdown，可引用保险库凭据。")}</p>
           </div>
           <span className="flex-1" />
           <Button size="sm" onClick={createFromTemplate}>
             <FilePlus2 size={13} strokeWidth={1.7} />
-            从模板新建
+            {tr("从模板新建")}
           </Button>
-          <IconButton label="刷新文档列表" onClick={load}>
+          <IconButton label={tr("刷新文档列表")} onClick={load}>
             <RefreshCw size={14} strokeWidth={1.7} />
           </IconButton>
         </div>
@@ -265,7 +269,7 @@ export function DocsView() {
           <div className="rounded-md border border-danger/30 bg-danger/10 px-3 py-2 text-[11px] text-danger">
             {error}
             <button type="button" className="ml-2 underline" onClick={load}>
-              重试
+              {tr("重试")}
             </button>
           </div>
         )}
@@ -277,17 +281,17 @@ export function DocsView() {
                 <Search size={13} strokeWidth={1.7} />
                 <input
                   className="min-w-0 flex-1 bg-transparent text-[11.5px] text-tx outline-none placeholder:text-tx3"
-                  placeholder="搜索标题 / 摘要"
+                  placeholder={tr("搜索标题 / 摘要")}
                   value={query}
                   onChange={(e) => setQuery(e.target.value)}
-                  aria-label="搜索文档"
+                  aria-label={tr("搜索文档")}
                 />
               </label>
             </div>
             <div className="min-h-0 flex-1 overflow-auto">
-              {loading && <p className="p-3 text-[11px] text-tx3">正在读取文档…</p>}
+              {loading && <p className="p-3 text-[11px] text-tx3">{tr("正在读取文档…")}</p>}
               {!loading && !docs.length && (
-                <EmptyState title="还没有文档" desc="点击「从模板新建」开始记录站点研究结论。" />
+                <EmptyState title={tr("还没有文档")} desc={tr("点击「从模板新建」开始记录站点研究结论。")} />
               )}
               {docs.map((doc) => (
                 <button
@@ -300,7 +304,7 @@ export function DocsView() {
                     {doc.title}
                   </span>
                   <span className="mt-0.5 flex items-center gap-1.5 text-[9.5px] text-tx3">
-                    <span className="truncate">{doc.site || "未标站点"}</span>
+                    <span className="truncate">{doc.site || tr("未标站点")}</span>
                     <span>·</span>
                     <span>v{doc.version}</span>
                     <span className="ml-auto font-mono">{fmtDay(doc.updated_at)}</span>
@@ -312,9 +316,9 @@ export function DocsView() {
 
           <div className="flex min-h-0 flex-col overflow-hidden rounded-[9px] border border-line bg-panel">
             {!detail && !detailLoading && (
-              <EmptyState title="选择左侧文档查看正文" desc="正文以本地安全渲染方式呈现，仅支持有限 Markdown 语法。" />
+              <EmptyState title={tr("选择左侧文档查看正文")} desc={tr("正文以本地安全渲染方式呈现，仅支持有限 Markdown 语法。")} />
             )}
-            {detailLoading && <p className="p-4 text-[11px] text-tx3">正在加载正文…</p>}
+            {detailLoading && <p className="p-4 text-[11px] text-tx3">{tr("正在加载正文…")}</p>}
             {detail && !detailLoading && (
               <>
                 <div className="flex flex-wrap items-center gap-2 border-b border-line px-3 py-2">
@@ -323,25 +327,25 @@ export function DocsView() {
                   </h3>
                   <Pill tone="idle">v{detail.version}</Pill>
                   <Pill tone={CONFIDENCE_TONE[detail.confidence] ?? "idle"}>
-                    置信度 {CONFIDENCE_LABEL[detail.confidence] ?? detail.confidence}
+                    {tr("置信度")} {CONFIDENCE_LABEL[detail.confidence] ?? detail.confidence}
                   </Pill>
-                  <IconButton label="编辑文档" onClick={openEdit}>
+                  <IconButton label={tr("编辑文档")} onClick={openEdit}>
                     <Pencil size={13} strokeWidth={1.7} />
                   </IconButton>
-                  <IconButton label="下载 Markdown" onClick={download}>
+                  <IconButton label={tr("下载 Markdown")} onClick={download}>
                     <Download size={13} strokeWidth={1.7} />
                   </IconButton>
-                  <IconButton label="删除文档" onClick={remove} className="hover:bg-danger/12 hover:text-danger">
+                  <IconButton label={tr("删除文档")} onClick={remove} className="hover:bg-danger/12 hover:text-danger">
                     <Trash2 size={13} strokeWidth={1.7} />
                   </IconButton>
                 </div>
                 <div className="min-h-0 flex-1 overflow-auto">
                   <article className="mx-auto w-full max-w-[780px] px-5 py-4 text-[12.5px] leading-[1.75] text-tx">
                     <p className="mb-3 text-[10.5px] text-tx3">
-                      站点 <b className="text-tx2">{detail.site || "未标站点"}</b>
+                      {tr("站点")} <b className="text-tx2">{detail.site || tr("未标站点")}</b>
                       {detail.source_run_id ? (
                         <>
-                          {" · 来源 "}
+                          {tr(" · 来源 ")}
                           <span className="font-mono">{detail.source_run_id}</span>
                         </>
                       ) : null}
@@ -378,7 +382,7 @@ export function DocsView() {
                           a: (p) => <a className="text-accent underline" target="_blank" rel="noreferrer" {...p} />,
                         }}
                       >
-                        {detail.body_md || "_（正文为空）_"}
+                        {detail.body_md || tr("_（正文为空）_")}
                       </ReactMarkdown>
                     </div>
                   </article>
@@ -391,16 +395,16 @@ export function DocsView() {
         <Dialog
           open={Boolean(editor)}
           onClose={() => (saving ? undefined : setEditor(null))}
-          title={editor?.id ? "编辑文档" : "新建文档"}
-          description="正文使用 Markdown；凭据请写引用名称，不要粘贴明文。"
+          title={editor?.id ? tr("编辑文档") : tr("新建文档")}
+          description={tr("正文使用 Markdown；凭据请写引用名称，不要粘贴明文。")}
           width={720}
           footer={
             <>
               <Button size="sm" onClick={() => setEditor(null)} disabled={saving}>
-                取消
+                {tr("取消")}
               </Button>
               <Button size="sm" variant="primary" onClick={save} disabled={saving}>
-                {saving ? "保存中…" : "保存"}
+                {saving ? tr("保存中…") : tr("保存")}
               </Button>
             </>
           }
@@ -408,11 +412,11 @@ export function DocsView() {
           {editor && (
             <div className="mt-2 grid grid-cols-2 gap-2">
               <label className="flex flex-col gap-1">
-                <span className="text-[10px] text-tx3">站点</span>
+                <span className="text-[10px] text-tx3">{tr("站点")}</span>
                 <Input value={editor.site} onChange={(e) => setEditor({ ...editor, site: e.target.value })} placeholder="example.com" />
               </label>
               <label className="flex flex-col gap-1">
-                <span className="text-[10px] text-tx3">置信度</span>
+                <span className="text-[10px] text-tx3">{tr("置信度")}</span>
                 <select
                   className="h-[29px] rounded-md border border-line-strong bg-bg px-2 text-[11.5px]"
                   value={editor.confidence}
@@ -420,25 +424,25 @@ export function DocsView() {
                     setEditor({ ...editor, confidence: e.target.value as "low" | "medium" | "high" })
                   }
                 >
-                  <option value="low">低</option>
-                  <option value="medium">中</option>
-                  <option value="high">高</option>
+                  <option value="low">{tr("低")}</option>
+                  <option value="medium">{tr("中")}</option>
+                  <option value="high">{tr("高")}</option>
                 </select>
               </label>
               <label className="col-span-2 flex flex-col gap-1">
-                <span className="text-[10px] text-tx3">标题</span>
-                <Input value={editor.title} onChange={(e) => setEditor({ ...editor, title: e.target.value })} />
+                <span className="text-[10px] text-tx3">{tr("标题")}</span>
+                <Input value={editor.title} onChange={(e) => setEditor({ ...editor, title: e.target.value })} placeholder={tr("例如：登录接口分析与验证流程")} />
               </label>
               <label className="col-span-2 flex flex-col gap-1">
-                <span className="text-[10px] text-tx3">摘要</span>
-                <Input value={editor.summary} onChange={(e) => setEditor({ ...editor, summary: e.target.value })} />
+                <span className="text-[10px] text-tx3">{tr("摘要")}</span>
+                <Input value={editor.summary} onChange={(e) => setEditor({ ...editor, summary: e.target.value })} placeholder={tr("用一两句话概括关键发现")} />
               </label>
               <label className="col-span-2 flex flex-col gap-1">
-                <span className="text-[10px] text-tx3">标签（逗号分隔）</span>
+                <span className="text-[10px] text-tx3">{tr("标签（逗号分隔）")}</span>
                 <Input value={editor.tags} onChange={(e) => setEditor({ ...editor, tags: e.target.value })} placeholder="sign, har, register" />
               </label>
               <label className="col-span-2 flex flex-col gap-1">
-                <span className="text-[10px] text-tx3">正文（Markdown）</span>
+                <span className="text-[10px] text-tx3">{tr("正文（Markdown）")}</span>
                 <Textarea
                   rows={14}
                   className="font-mono text-[11px]"

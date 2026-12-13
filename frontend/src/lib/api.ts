@@ -1,3 +1,4 @@
+import { bilingual } from "@/i18n/locale";
 export interface ApiOptions {
   method?: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
   body?: unknown;
@@ -40,7 +41,7 @@ export async function api<T = unknown>(path: string, options: ApiOptions = {}): 
   if (resp.status === 401) {
     const next = location.pathname + location.search;
     location.replace("/login" + (next && next !== "/" ? "?next=" + encodeURIComponent(next) : ""));
-    throw new ApiError(401, "会话已过期，正在跳转登录…");
+    throw new ApiError(401, bilingual("会话已过期，正在跳转登录…", "Session expired. Redirecting to sign-in…"));
   }
   if (options.raw) {
     if (!resp.ok) throw new ApiError(resp.status, `HTTP ${resp.status}`);

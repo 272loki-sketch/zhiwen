@@ -1,5 +1,4 @@
 from pathlib import Path
-from typing import Any
 
 from .log_utils import log_exception
 

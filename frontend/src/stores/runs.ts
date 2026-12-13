@@ -1,3 +1,4 @@
+import { tr } from "@/i18n";
 import { create } from "zustand";
 import { get, listOf, patch, post, del } from "@/lib/api";
 import type { Folder, RunMeta } from "@/lib/types";
@@ -45,7 +46,7 @@ export const useRuns = create<RunsState>((set, get_) => ({
         loadedAt: Date.now(),
       });
     } catch (err: any) {
-      set({ loading: false, error: err?.message ?? "会话列表加载失败" });
+      set({ loading: false, error: err?.message ?? tr("会话列表加载失败") });
     }
   },
   setArchived: (archived) => set({ archived }),

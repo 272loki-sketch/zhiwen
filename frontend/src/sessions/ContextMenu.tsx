@@ -3,6 +3,7 @@ import {
   Pencil,
   Sparkles,
   Pin,
+  Plus,
   Archive,
   Copy,
   ExternalLink,
@@ -83,4 +84,4 @@ export function ContextMenu({
   );
 }
 
-export const icons = { Pencil, Sparkles, Pin, Archive, Copy, ExternalLink, Columns2, Trash2 };
+export const icons = { Pencil, Sparkles, Pin, Plus, Archive, Copy, ExternalLink, Columns2, Trash2 };

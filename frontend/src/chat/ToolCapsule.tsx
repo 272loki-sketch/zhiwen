@@ -1,5 +1,8 @@
+import { tr } from "@/i18n";
 import { cn } from "@/components/ui/cn";
-import { describeTool, fmtMs, toolMeta } from "./toolMeta";
+import { useUi } from "@/stores/ui";
+import type { ToolCall } from "@/lib/types";
+import { describeTool, fmtMs, summarizeResult, toolMeta } from "./toolMeta";
 import type { RawToolEvent } from "./toolJournal";
 
 const LIMIT = 8;
@@ -49,7 +52,7 @@ export function ToolCapsule({
       >
         {meta.glyph}
       </span>
-      <span className="truncate font-mono">{ev.name}</span>
+      <span className="truncate">{meta.label || ev.name}</span>
       {ev.durationMs > 0 && <span className="flex-none text-tx3">{fmtMs(ev.durationMs)}</span>}
     </button>
   );
@@ -69,15 +72,101 @@ export function ToolCapsules({
     <div className="my-2.5 flex flex-wrap gap-1.5">
       {hidden > 0 && (
         <span className="inline-flex h-[26px] items-center px-1.5 text-[10.5px] text-tx3">
-          ＋{hidden} 次较早调用
+          ＋{tr("{0} 次较早调用", hidden)}
         </span>
       )}
       {shown.map((ev) => (
         <ToolCapsule key={ev.callId || `${ev.name}-${ev.ts}`} ev={ev} onFocus={onFocus} />
       ))}
       {list.length > LIMIT && (
-        <span className="inline-flex h-[26px] items-center px-1.5 text-[10.5px] text-tx3">明细见右侧检查器</span>
+        <span className="inline-flex h-[26px] items-center px-1.5 text-[10.5px] text-tx3">{tr("明细见右侧检查器")}</span>
       )}
+    </div>
+  );
+}
+
+export function InlineToolList({
+  tools,
+  runId,
+}: {
+  tools: ToolCall[];
+  runId: string;
+}) {
+  if (!tools.length) return null;
+  const focus = (callId: string) => useUi.getState().focusToolCall(runId, callId);
+
+  return (
+    <div className="my-1.5 flex flex-col gap-1">
+      {tools.map((call, idx) => {
+        const meta = toolMeta(call.name);
+        const target = describeTool(call.name, call.args);
+        const durationMs =
+          call.durationMs ??
+          (call.startedAt && call.endedAt ? Math.max(0, (call.endedAt - call.startedAt) * 1000) : 0);
+        const summary = call.result ? summarizeResult(call.name, call.result) : null;
+        const statusBadge =
+          call.status === "running"
+            ? { text: tr("执行中"), cls: "text-accent" }
+            : call.status === "skipped"
+              ? { text: tr("已跳过"), cls: "text-amber" }
+              : call.status === "fail"
+                ? { text: summary && !summary.ok ? summary.text : tr("失败"), cls: "text-danger" }
+                : summary && summary.text !== tr("完成")
+                  ? { text: summary.text, cls: "text-teal" }
+                  : null;
+
+        return (
+          <button
+            key={call.callId || `${call.name}-${idx}`}
+            type="button"
+            onClick={() => focus(call.callId)}
+            title={`${meta.label}${target ? ` · ${target}` : ""}${durationMs ? ` · ${fmtMs(durationMs)}` : ""}`}
+            className={cn(
+              "group relative flex w-full min-w-0 items-center gap-2 overflow-hidden rounded-md border px-2 py-1 text-left text-[11px] transition-colors",
+              call.status === "running"
+                ? "border-accent/30 bg-accent/6 text-tx"
+                : call.status === "fail"
+                  ? "border-danger/25 bg-danger/5 text-tx2 hover:border-danger/45 hover:text-tx"
+                  : "border-line bg-panel/70 text-tx2 hover:border-accent/35 hover:bg-accent/5 hover:text-tx"
+            )}
+          >
+            {call.status === "running" && (
+              <span
+                aria-hidden
+                className="pointer-events-none absolute inset-0 -translate-x-full animate-[beam_1.8s_linear_infinite] bg-[linear-gradient(90deg,transparent,rgba(126,139,240,.14),transparent)]"
+              />
+            )}
+            <span
+              className={cn(
+                "grid h-4 w-4 shrink-0 place-items-center rounded font-mono text-[9px]",
+                call.status === "ok" && "bg-teal/12 text-teal",
+                call.status === "running" && "bg-accent/15 text-accent",
+                call.status === "fail" && "bg-danger/12 text-danger",
+                call.status === "skipped" && "bg-amber/12 text-amber"
+              )}
+            >
+              {meta.glyph}
+            </span>
+            <span className="shrink-0 font-medium text-tx/90">{meta.label}</span>
+            {target && (
+              <span className="min-w-0 flex-1 truncate font-mono text-[10px] text-tx3 group-hover:text-tx2">
+                {target}
+              </span>
+            )}
+            {!target && <span className="flex-1" />}
+            {statusBadge && (
+              <span className={cn("max-w-[140px] shrink-0 truncate font-mono text-[9.5px]", statusBadge.cls)}>
+                {statusBadge.text}
+              </span>
+            )}
+            {durationMs > 0 && (
+              <span className="shrink-0 font-mono text-[9.5px] tabular-nums text-tx3">
+                {fmtMs(durationMs)}
+              </span>
+            )}
+          </button>
+        );
+      })}
     </div>
   );
 }

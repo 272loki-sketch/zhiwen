@@ -32,7 +32,7 @@ from .llm_gateway import UnifiedLLMGateway
 from .log_utils import log_exception
 from .maildesk_bridge import MaildeskScopedGateway
 from .rea_provisioner import ReaProvisioner
-from .state_db import PROJECT_ROOT, HostStateStore
+from .state_db import PROJECT_ROOT, HostStateStore, redact_secret_values
 from .tls_policy import allow_domain
 
 # Hot updates run the app from an overlay code root (`JINGHONG_CODE_ROOT`, exported by
@@ -98,7 +98,7 @@ class ProviderPayload(BaseModel):
     api_key: str = ""
     extra_headers: dict[str, str] = Field(default_factory=dict)
     proxy_url: str = ""
-    # 0 = 未指定：新建走默认值，编辑时保留原值（见 StateStore.upsert_provider）。
+    # 0 = 未指定：编辑同一模型时保留原配置，否则使用默认值。
     max_tokens: int = 0
     is_default: bool = False
     is_vision: bool = False
@@ -260,10 +260,19 @@ class AgentStartPayload(BaseModel):
     run_id: str = ""
     folder_id: str = ""
     max_steps: int = 0
+    # Targets the operator picked by hand before sending (document/vault ids).
+    # A hand-picked target is pre-authorized; autonomous calls still pause for approval.
+    reference_targets: list[dict[str, str]] = []
 
 
 class AgentResumePayload(BaseModel):
     note: str = ""
+
+
+class AgentReferenceApprovalPayload(BaseModel):
+    decision: str = "approve"
+    scope: str = "once"
+    request_id: str = ""
 
 
 class AgentRunPatchPayload(BaseModel):
@@ -380,6 +389,7 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         hub.bind_loop(asyncio.get_running_loop())
+        store.scrub_vault_secrets_from_runs()
         orchestrator.recover_interrupted_runs()
         yield
 
@@ -715,8 +725,8 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
 
     # 必须注册在 /api/documents/{doc_id} 之前，否则 "template" 会被当成 doc_id 吞掉。
     @app.get("/api/documents/template")
-    async def documents_template() -> dict[str, Any]:
-        return {"template": store.document_template()}
+    async def documents_template(lang: str = "") -> dict[str, Any]:
+        return {"template": store.document_template(lang=lang)}
 
     @app.get("/api/documents/{doc_id}")
     async def documents_get(doc_id: str) -> dict[str, Any]:
@@ -875,6 +885,12 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
             return await llm_gw.test_provider(prov)
         except Exception as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    @app.post("/api/providers/{provider_id}/default")
+    async def set_default_provider(provider_id: str) -> dict[str, Any]:
+        if not store.set_default_provider(provider_id):
+            raise HTTPException(status_code=404, detail="Provider not found")
+        return {"ok": True}
 
     @app.delete("/api/providers/{provider_id}")
     async def remove_provider(provider_id: str) -> dict[str, Any]:
@@ -1111,6 +1127,27 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
                 ],
             }
 
+        def directory_size(directory: Path) -> int:
+            total = 0
+            stack = [directory]
+            while stack:
+                current = stack.pop()
+                try:
+                    children = list(os.scandir(current))
+                except OSError:
+                    continue
+                for child in children:
+                    try:
+                        if child.is_symlink():
+                            continue
+                        if child.is_dir(follow_symlinks=False):
+                            stack.append(Path(child.path))
+                        elif child.is_file(follow_symlinks=False):
+                            total += child.stat(follow_symlinks=False).st_size
+                    except OSError:
+                        continue
+            return total
+
         entries: list[dict[str, Any]] = []
         for child in sorted(target.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower())):
             if child.name == ".DS_Store" or child.is_symlink():
@@ -1124,7 +1161,7 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
                         "path": f"/sandbox/{c_rel}",
                         "rel_path": c_rel,
                         "is_dir": child.is_dir(),
-                        "size": st.st_size,
+                        "size": directory_size(child) if child.is_dir() else st.st_size,
                         "mtime": st.st_mtime,
                     }
                 )
@@ -1288,9 +1325,10 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
         }
 
     @app.get("/api/agent/runs/{run_id}")
-    async def agent_get_run(run_id: str, include_messages: bool = False) -> dict[str, Any]:
+    async def agent_get_run(run_id: str, include_messages: bool = True) -> dict[str, Any]:
         active = orchestrator.active_runs.get(run_id)
         saved_meta = store.get_agent_run_meta(run_id) if active else None
+        secret_pairs = store.get_vault_secret_pairs()
         if active:
             result = {
                 "id": active.run_id,
@@ -1300,16 +1338,21 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
                 "is_pinned": bool(saved_meta.get("is_pinned", False)) if saved_meta else False,
                 "is_archived": bool(saved_meta.get("is_archived", False)) if saved_meta else False,
                 "folder_id": str(saved_meta.get("folder_id") or active.folder_id) if saved_meta else active.folder_id,
-                "events": active.events,
+                "events": redact_secret_values(active.events, secret_pairs),
                 "usage": dict(active.usage_totals),
-                "checkpoint": active.checkpoint,
+                "checkpoint": redact_secret_values(active.checkpoint, secret_pairs),
             }
             if include_messages:
-                result["messages"] = active.messages
+                result["messages"] = redact_secret_values(active.messages, secret_pairs)
             return result
         saved = store.get_agent_run(run_id, include_messages=include_messages)
         if not saved:
             raise HTTPException(status_code=404, detail="Run not found")
+        if secret_pairs:
+            saved["events"] = redact_secret_values(saved.get("events") or [], secret_pairs)
+            saved["checkpoint"] = redact_secret_values(saved.get("checkpoint") or {}, secret_pairs)
+            if include_messages and "messages" in saved:
+                saved["messages"] = redact_secret_values(saved.get("messages") or [], secret_pairs)
         return saved
 
     @app.patch("/api/agent/runs/{run_id}")
@@ -1351,6 +1394,7 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
                 run_id=payload.run_id,
                 folder_id=payload.folder_id,
                 max_steps=payload.max_steps,
+                reference_targets=payload.reference_targets,
             )
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -1361,6 +1405,22 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
             return orchestrator.resume_from_human(run_id, note=payload.note)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/agent/runs/{run_id}/reference-approval")
+    async def agent_reference_approval(run_id: str, payload: AgentReferenceApprovalPayload) -> dict[str, Any]:
+        decision = payload.decision if payload.decision in ("approve", "deny") else "deny"
+        scope = payload.scope if payload.scope in ("once", "session") else "once"
+        try:
+            return orchestrator.resolve_reference_approval(
+                run_id,
+                decision=decision,
+                scope=scope,
+                request_id=payload.request_id,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @app.post("/api/agent/runs/{run_id}/stop")
     async def agent_stop(run_id: str) -> dict[str, Any]:
