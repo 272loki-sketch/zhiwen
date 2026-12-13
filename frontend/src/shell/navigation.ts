@@ -1,0 +1,16 @@
+import { CircleCheck, FileText, FolderOpen, House, KeyRound, Mail, MessagesSquare, Settings } from "lucide-react";
+import { tr } from "@/i18n";
+import type { ViewName } from "@/stores/ui";
+
+export const views = {
+  home: { label: () => tr("首页"), icon: House },
+  chat: { label: () => tr("工作台"), icon: MessagesSquare },
+  space: { label: () => tr("工作空间"), icon: FolderOpen },
+  vault: { label: () => tr("保险库"), icon: KeyRound },
+  docs: { label: () => tr("文档管理"), icon: FileText },
+  review: { label: () => tr("待审核"), icon: CircleCheck },
+  mail: { label: () => tr("邮箱管理"), icon: Mail },
+  settings: { label: () => tr("系统设置"), icon: Settings },
+} satisfies Record<ViewName, { label: () => string; icon: typeof House }>;
+
+export const viewNames = Object.keys(views) as ViewName[];

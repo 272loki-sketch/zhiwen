@@ -1,0 +1,217 @@
+<p align="center">
+  <a href="README.md">简体中文</a> · <strong>English</strong>
+</p>
+
+<p align="center">
+  <img src="assets/banner.jpg" width="640" alt="jinghong · 翩若惊鸿，落地无声" />
+</p>
+
+<h1 align="center">jinghong · Self-hosted AI workbench</h1>
+
+<p align="center">
+  Run tasks in your browser, inspect each step, and review the results before saving them as reusable documents.
+</p>
+
+<p align="center">
+  <a href="https://github.com/JamesZhaoY/jinghong/releases"><img alt="Release" src="https://img.shields.io/github/v/release/JamesZhaoY/jinghong?style=flat-square&amp;label=release&amp;color=5865c5" /></a>
+  <a href="https://github.com/JamesZhaoY/jinghong/actions/workflows/ci.yml"><img alt="Continuous integration" src="https://img.shields.io/github/actions/workflow/status/JamesZhaoY/jinghong/ci.yml?branch=main&amp;style=flat-square&amp;label=CI" /></a>
+  <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-31766b?style=flat-square" /></a>
+  <a href="#community"><img alt="QQ Group" src="https://img.shields.io/badge/QQ%20Group-1109587710-4f5bd5?style=flat-square" /></a>
+</p>
+
+<p align="center">
+  <a href="https://jameszhaoy.github.io/jinghong/"><strong>Try the demo</strong></a> ·
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#workbench-guide">Workbench guide</a> ·
+  <a href="#deployment-and-maintenance">Deployment and maintenance</a> ·
+  <a href="#development">Development</a> ·
+  <a href="#community">Community</a> ·
+  <a href="#disclaimer-and-license">Disclaimer</a> ·
+  <a href="CHANGELOG.md">Changelog</a>
+</p>
+
+jinghong helps you inspect how an AI assistant completes a task—whether you are testing a website, automating an internal workflow, or organizing research notes. The conversation streams per-step reasoning, brief progress notes, and clickable inline tool rows live, then folds them cleanly above the final reply. The inspector lists each call’s action, inputs, results, and duration in order, alongside multi-turn plans and token usage. When a task needs your judgment or credential approval, open the live browser view or answer the inline approval card to continue.
+
+On desktop, you can open **up to six conversations** side by side. Your deployment stores proposals, task files, and execution history. The model provider and tools you choose determine which parts of a task are sent to external services.
+
+> [!TIP]
+> [Explore the static demo](https://jameszhaoy.github.io/jinghong/) with sample data and simulated events. It uses the same React source as the deployed console. You can try it without Docker or a model API key.
+
+## Quick start
+
+You need Git, Bash, OpenSSL, and Docker with Compose v2. The repository includes the compiled frontend, so you can deploy it without installing Node.js.
+
+### 1. Start the local services
+
+```bash
+git clone https://github.com/JamesZhaoY/jinghong.git
+cd jinghong
+
+if [ ! -f .env ]; then
+  (umask 077
+   token=$(openssl rand -hex 32) &&
+   printf 'WORKBENCH_BIND=127.0.0.1\nWORKBENCH_INTERNAL_TOKEN=%s\n' "$token" > .env)
+fi
+
+./start.sh
+docker compose ps
+```
+
+The first build downloads base images and dependencies. Once `workbench`, `proxy-gateway`, and `sandbox` are running, open the [local console](http://127.0.0.1:10000/).
+
+### 2. Create the administrator account
+
+On a fresh installation, run the following command once from the repository root. It creates the `admin` account through the local setup endpoint inside the container. The terminal hides your password as you type. Choose a password between 8 and 256 characters (12+ characters mixing uppercase, lowercase, numbers, and symbols is recommended). If an administrator already exists, sign in with that account.
+
+```bash
+docker compose exec workbench python -c '
+from getpass import getpass
+import httpx
+
+response = httpx.post("http://127.0.0.1:10000/api/auth/setup",
+                      json={"username": "admin", "password": getpass("Admin password: ")})
+response.raise_for_status()
+print("Administrator account created.")
+'
+```
+
+In **Settings → Models → Add provider** (系统设置 → 模型配置 → 新增供应商), enter the base URL, API key, and model name. Choose the matching protocol and test the connection. The workbench supports OpenAI Chat, OpenAI Responses, Anthropic Messages, and Gemini Native. Both **Camoufox** (for browser tasks) and the **REA environment** (for JS bundle analysis, HAR inspection, and local environment reconstruction) can be installed on demand under **Settings → Version & environment** (系统设置 → 版本与环境); both are cached under `data/` so the runtime image stays slim without bundling a browser or Node.js.
+
+### 3. Run your first task
+
+Open **Workbench → New task** (工作台 → 新建任务). Try this prompt to follow a document from the initial draft through review.
+
+> Draft a release checklist for our internal documentation site. Cover homepage links, site search, and mobile layout. For each check, include the steps, the expected result, and where to record the outcome. Format the checklist as Markdown and submit it for review.
+
+Open **Review** (待审核) and check the title and body. Once you approve the proposal, you can read or download the Markdown file in **Documents** (文档管理).
+
+## Workbench guide
+
+**Switch languages** using the language button next to the theme toggle at the bottom of the sidebar. On mobile, open **More** (更多). You can also switch on the sign-in screen. Your browser remembers the selection. Changing languages keeps your conversations and drafts open and leaves messages and documents in their original language.
+
+| View | What you can do |
+| --- | --- |
+| Home · 首页 | Check active tasks, pending reviews, document and credential counts, and service health. |
+| Workbench · 工作台 | Switch models, attach documents or vault entries via `@` / Reference, follow live chain-of-thought and inline tool steps, organize folders, split views, search messages, and open the live browser. |
+| Workspace · 工作空间 | Browse task folders, preview Markdown, code, JSON, and images, copy paths, or download files. |
+| Vault · 保险库 | Organize credentials by site and type. Revealing a value requires confirmation and hides it again after eight seconds. |
+| Documents · 文档管理 | Create Markdown documents from templates, filter by site, edit, and export. |
+| Review · 待审核 | Inspect, edit, approve, or reject document and credential proposals. Approval checks the content hash. |
+| Mail · 邮箱管理 | Connect your own Microsoft Graph and iCloud test mailboxes and read verification notifications from inbox and junk folders. |
+| Settings · 系统设置 | Configure models and proxies, manage runtimes and updates, change your password, and review sign-in sessions. |
+
+### Reference documents and zero-plaintext vault secrets
+
+In the Workbench composer, click **Reference** (引用) or type `@` to search and attach archived **Documents** or **Vault entries**:
+
+- **Pre-authorized manual picks**: Targets you pick before sending are authorized for that turn, so the agent can read them without prompting again.
+- **Approval gate for autonomous calls**: If the agent calls `document_reference` or `vault_reference` on its own, the run pauses with an approval card offering **Deny**, **Allow once**, or **Allow for session** (for vault secrets, session approval is strictly scoped to that single entry and never unlocks the rest of the vault).
+- **Zero-plaintext secret handles & output redaction**: Vault secrets never enter the conversation context, event logs, or files on disk. The model receives only a `{{vault:<id>}}` handle usable exclusively in controlled credential-submission tools (`browser_type` / `protocol_http_request`, never in `sandbox_run_python` scripts). The executor resolves handles right before dispatch, redacts any echoed secret from responses and history endpoints, and expires "Allow once" handles immediately after one use or when the turn ends.
+
+### Inspect a run
+
+While a run is active, the thread streams each step’s **thinking process** (with live duration, auto-collapsing once tools or the final reply start), milestone progress notes, and clickable inline tool rows. Once finished, the steps fold into a single **Thinking & execution** card above the final answer (long runs automatically fold middle steps and replay identically on reload).
+
+Both the inline stream and the **Execution** (执行) tab display localized human-readable tool actions (e.g., *Open browser*, *HTTP request*, *Run Python*) matching the active UI language. Clicking any inline tool row opens the inspector and jumps straight to that call, where expanding reveals the raw tool ID, inputs, and results. **Plan** (计划) tracks multi-turn goals, tool call counts, and stage checkpoints across turns, and **Usage** (用量) summarizes model requests and token counts.
+
+On smaller desktop screens, open the inspector from the top bar using **Execution history** (执行记录面板). On mobile, use the bottom navigation bar and tap **More** (更多) for additional views.
+
+| Action | macOS | Windows / Linux |
+| --- | --- | --- |
+| Search commands and conversations | `⌘ K` | `Ctrl K` |
+| Find text in the current conversation | `⌘ F` | `Ctrl F` |
+| Next / previous match | `Enter` / `Shift Enter` | `Enter` / `Shift Enter` |
+| Toggle the desktop conversation sidebar | `⌘ B` | `Ctrl B` |
+| Toggle light and dark themes | `⌘ J` | `Ctrl J` |
+| Close the find bar, command palette, or live view | `Esc` | `Esc` |
+
+## Deployment and maintenance
+
+```mermaid
+flowchart LR
+    UI["Browser"] -->|HTTP / WebSocket| Web["workbench<br/>Console and orchestration"]
+    Web --> Gateway["proxy-gateway<br/>Internal requests and live view"]
+    Gateway --> Sandbox["sandbox<br/>Browser and task execution"]
+    Web --> Model["Configured model provider"]
+    Web --- State[("Local databases and settings")]
+    Sandbox --- Files[("Task files")]
+```
+
+`workbench` serves the UI and API through FastAPI. `sandbox` connects only to Docker’s internal `sandbox_net` network (with no direct public route); all outbound traffic is routed through `proxy-gateway`, which bridges `sandbox_net` and `egress_net`. See [compose.yaml](compose.yaml) for service definitions, networks, and volume mounts.
+
+### Configuration and storage
+
+| Setting or path | Purpose |
+| --- | --- |
+| `.env` | Bind address, console port, and internal service token. See [.env.example](.env.example) for additional settings. |
+| `data/` | Databases, encryption keys, persistent runtime caches (including `camoufox_cache` and `rea_env`, reused across image rebuilds), and task files. Before migrating, stop the services and back up this directory together with `.env`. Restrict access to the backup. |
+| `data/sandbox_root/` | The workspace on the host, including `tmp`, `workspace`, and `artifacts`. |
+| `data/app_runtime/current` | Points to the active release after an in-app update. |
+
+The quick start binds the console to `127.0.0.1:10000`. Running Compose directly without `WORKBENCH_BIND` binds the port to `0.0.0.0`. Before allowing access from other devices, create the administrator account and review the optional [Caddy HTTPS configuration](docker/caddy/README.md).
+
+### Common operations
+
+| Task | Command or menu |
+| --- | --- |
+| Check service status | `docker compose ps` |
+| Troubleshoot startup | `docker compose logs --tail=100 workbench proxy-gateway sandbox` |
+| Stop services and keep local data | `./stop.sh` |
+| Start services again | `./start.sh` |
+| Check for updates, apply a release, or roll back | **Settings → Version & environment** (系统设置 → 版本与环境) |
+
+**Finish active tasks and resolve pending human interventions before updating.** The updater checks whether the release is compatible with the installed images, then reloads the sandbox, gateway, and console in sequence. If a rebuild is required, check out the target release locally and run `docker compose up -d --build`.
+
+<details>
+<summary><strong>Why does the console still show the previous UI after a rebuild?</strong></summary>
+
+Check the current version under **Settings → Version & environment**. Run `docker compose logs --tail=100 workbench` and look for `Starting host.app:app from`. A path of `/app` indicates that the service loaded the code in the image. A path under `app_runtime` indicates that an installed release is active. Once you have confirmed the running version, reload the browser.
+
+</details>
+
+## Development
+
+CI uses Node.js 20 and Python 3.12. Run each example from the repository root.
+
+```bash
+cd frontend
+npm ci
+npm run build
+cd ..
+```
+
+`npm run build` runs the TypeScript checks before Vite generates `web/`. When changing the [frontend source](frontend/src/), commit the generated `web/` files with your changes. CI rebuilds the frontend and compares the output. The runtime image serves those static files directly.
+
+```bash
+python3 tools/build_demo.py --out /tmp/jinghong-demo
+python3 -m http.server 8000 --bind 127.0.0.1 --directory /tmp/jinghong-demo
+```
+
+Open the [local demo](http://127.0.0.1:8000/). The [demo builder](tools/build_demo.py) clears the specified output directory, rebuilds the frontend with relative asset paths, and injects mock API responses and WebSocket events.
+
+The backend lives in [host/](host/), [gateway/](gateway/), and [sandbox/](sandbox/). In a Python virtual environment, run the same checks as [CI](.github/workflows/ci.yml).
+
+```bash
+python -m pip install fastapi httpx pytest pytest-asyncio websockets ruff==0.8.4
+python -m pytest tests/ --ignore=tests/test_workbench_core.py -q
+ruff check host sandbox tests --select=F,E9
+```
+
+[Issues](https://github.com/JamesZhaoY/jinghong/issues) and pull requests are welcome. For bug reports, include the application version, environment, steps to reproduce, and expected behavior. Remove credentials, account details, and session data from screenshots and logs before sharing them.
+
+## Community
+
+Join the **jinghong QQ Group** (`1109587710`) to share setup tips, feedback, and feature ideas, or open a [GitHub Issue](https://github.com/JamesZhaoY/jinghong/issues).
+
+<p>
+  <img src="assets/qq-group.jpg" width="220" alt="jinghong QQ Group QR code (1109587710)" />
+</p>
+
+## Disclaimer and license
+
+> [!IMPORTANT]
+> This project (`jinghong`) is provided **solely for personal learning, technical research, testing on systems you own, and authorized workflow automation**. By downloading, deploying, or using this software, you acknowledge and agree to the following terms:
+
+1. **Authorized and lawful use**: Use jinghong only on websites, APIs, and systems that you own or have explicit written authorization to test. You must comply with all applicable local and international laws, cybersecurity and privacy regulations, and target service terms (ToS). Unauthorized access, malicious scraping, bulk abuse, circumvention of security or anti-abuse controls, or any infringement of third-party rights is strictly prohibited.
+2. **No warranty and user responsibility**: This software is provided "AS IS", without warranty of any kind, express or implied, including but not limited to merchantability, fitness for a particular purpose, or non-infringement. AI-generated outputs and automated actions may make mistakes or cause unintended side effects; always review changes manually before approving external writes, credential actions, or production operations, and safeguard your `.env`, encryption keys, and `data/` directory. You assume sole responsibility for all actions and outcomes—the authors and contributors accept no liability for any direct or indirect damages, account restrictions, data loss, or legal consequences arising from the use or misuse of this project.
+3. **Open-source license and third-party components**: jinghong is released under the [MIT License](LICENSE). This project does not supply model API keys, proxy nodes, or email accounts; any integrated or on-demand third-party components (such as Camoufox and REA) remain subject to their respective licenses and terms.

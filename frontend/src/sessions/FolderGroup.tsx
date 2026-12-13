@@ -1,5 +1,6 @@
+import { tr } from "@/i18n";
 import { useDroppable } from "@dnd-kit/core";
-import { ChevronRight, Folder, FolderPlus, Plus } from "lucide-react";
+import { ChevronRight, Folder, FolderOpen, FolderPlus, Plus } from "lucide-react";
 import type { Folder as FolderType, RunMeta } from "@/lib/types";
 import { cn } from "@/components/ui/cn";
 import { RunItem } from "./RunItem";
@@ -10,6 +11,8 @@ export function FolderGroup({
   collapsed,
   onToggle,
   activeRunId,
+  highlighted,
+  onCreateTask,
   onSelect,
   onRunContext,
   onFolderContext,
@@ -19,6 +22,8 @@ export function FolderGroup({
   collapsed: boolean;
   onToggle: () => void;
   activeRunId: string;
+  highlighted: boolean;
+  onCreateTask?: () => void;
   onSelect: (runId: string) => void;
   onRunContext: (run: RunMeta, e: React.MouseEvent) => void;
   onFolderContext?: (folder: FolderType, e: React.MouseEvent) => void;
@@ -27,14 +32,16 @@ export function FolderGroup({
     id: `folder:${folder?.id ?? "__none"}`,
     data: { folderId: folder?.id ?? "" },
   });
+  const FolderIcon = folder ? (collapsed ? Folder : FolderOpen) : FolderPlus;
 
   return (
     <div className="mt-1.5">
       <div
         ref={setNodeRef}
         className={cn(
-          "flex items-center gap-1 rounded-md px-1.5 py-1 transition-colors",
-          isOver && "bg-accent/13 outline outline-1 outline-accent/35"
+          "group/folder flex min-h-8 items-center gap-1 rounded-md px-1.5 transition-colors",
+          highlighted ? "bg-accent/10" : "hover:bg-accent/6",
+          isOver && "bg-accent/20 outline outline-1 -outline-offset-1 outline-accent/55"
         )}
         onContextMenu={(e) => {
           if (!folder) return;
@@ -46,26 +53,33 @@ export function FolderGroup({
           type="button"
           onClick={onToggle}
           aria-expanded={!collapsed}
-          className="flex min-w-0 flex-1 items-center gap-1 text-left"
+          className="flex min-w-0 flex-1 items-center gap-1.5 py-1 text-left"
         >
           <ChevronRight
             size={12}
             strokeWidth={1.7}
             className={cn("flex-none text-tx3 transition-transform", !collapsed && "rotate-90")}
           />
-          {folder ? (
-            <Folder size={12} strokeWidth={1.7} className="flex-none text-tx3" />
-          ) : (
-            <FolderPlus size={12} strokeWidth={1.7} className="flex-none text-tx3" />
-          )}
-          <span className="truncate text-[10px] font-semibold uppercase tracking-[0.05em] text-tx3">
-            {folder?.name ?? "未分组"}
+          <FolderIcon size={13} strokeWidth={1.7} className={cn("flex-none", highlighted || isOver ? "text-accent" : "text-tx3")} />
+          <span title={folder?.name} className={cn("truncate text-[11px] font-medium", highlighted ? "text-tx" : "text-tx2")}>
+            {folder?.name ?? tr("未分组")}
           </span>
-          <span className="ml-auto pr-1 font-mono text-[9.5px] text-tx3">{runs.length}</span>
+          <span className="ml-auto pr-1 font-mono text-[9.5px] tabular-nums text-tx3">{runs.length}</span>
         </button>
+        {onCreateTask && (
+          <button
+            type="button"
+            onClick={onCreateTask}
+            aria-label={tr("新建任务（{0}）", folder?.name ?? tr("未分组"))}
+            title={tr("新建任务")}
+            className="grid size-7 flex-none place-items-center rounded-md text-tx3 hover:bg-accent/13 hover:text-tx focus-visible:opacity-100 pointer-fine:opacity-0 pointer-fine:group-hover/folder:opacity-100"
+          >
+            <Plus size={13} strokeWidth={1.7} />
+          </button>
+        )}
       </div>
       {!collapsed && (
-        <div className="mt-0.5 flex flex-col gap-px">
+        <div className={cn("mt-0.5 ml-3 flex flex-col gap-px border-l pl-2", highlighted ? "border-accent/40" : "border-line-strong")}>
           {runs.map((run) => (
             <RunItem
               key={run.id}
@@ -75,7 +89,7 @@ export function FolderGroup({
               onContextMenu={(e) => onRunContext(run, e)}
             />
           ))}
-          {!runs.length && <p className="px-2 py-1 text-[10px] text-tx3">拖拽会话到此处归类</p>}
+          {!runs.length && <p className="px-2 py-1 text-[10px] text-tx3">{tr("拖拽会话到此处归类")}</p>}
         </div>
       )}
     </div>
@@ -87,8 +101,8 @@ export function NewFolderButton({ onCreate }: { onCreate: () => void }) {
     <button
       type="button"
       onClick={onCreate}
-      aria-label="新建目录"
-      title="新建目录"
+      aria-label={tr("新建目录")}
+      title={tr("新建目录")}
       className="grid h-[26px] w-[26px] place-items-center rounded-md text-tx3 transition-colors hover:bg-accent/10 hover:text-tx"
     >
       <Plus size={14} strokeWidth={1.7} />

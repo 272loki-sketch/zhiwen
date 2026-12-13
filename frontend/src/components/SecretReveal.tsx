@@ -1,3 +1,4 @@
+import { tr } from "@/i18n";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Eye, EyeOff } from "lucide-react";
 import { IconButton } from "@/components/ui/primitives";
@@ -83,12 +84,12 @@ export function SecretCell({
     <span className="inline-flex min-w-0 items-center gap-1">
       <code
         className="max-w-[104px] truncate font-mono text-[11px] tracking-[.1em] text-tx3"
-        title={visible ? "正在显示明文" : "已隐藏"}
+        title={visible ? tr("正在显示明文") : tr("已隐藏")}
       >
         {visible ? value : mask}
       </code>
       <IconButton
-        label={visible ? `立即隐藏${label}` : `显示${label}`}
+        label={visible ? tr("立即隐藏{0}", label) : tr("显示{0}", label)}
         onClick={visible ? onHide : onReveal}
         className={visible ? "text-amber" : undefined}
       >

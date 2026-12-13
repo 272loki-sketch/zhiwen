@@ -1,3 +1,4 @@
+import { tr } from "@/i18n";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Eraser, Gauge, Plus, RefreshCw, Trash2 } from "lucide-react";
 import { Button, EmptyState, IconButton, Input, Panel, Pill, Segment, Textarea } from "@/components/ui/primitives";
@@ -26,17 +27,17 @@ const PROTOCOLS = [
 function statusTone(status: string): { tone: "ok" | "warn" | "err" | "idle"; text: string } {
   switch (status) {
     case "active":
-      return { tone: "ok", text: "激活" };
+      return { tone: "ok", text: tr("激活") };
     case "ok":
     case "ready":
-      return { tone: "ok", text: "可用" };
+      return { tone: "ok", text: tr("可用") };
     case "pending":
-      return { tone: "warn", text: "待测" };
+      return { tone: "warn", text: tr("待测") };
     case "error":
     case "failed":
-      return { tone: "err", text: "失败" };
+      return { tone: "err", text: tr("失败") };
     default:
-      return { tone: "idle", text: status || "未知" };
+      return { tone: "idle", text: status || tr("未知") };
   }
 }
 
@@ -60,7 +61,7 @@ export function ProxiesTab() {
     try {
       setData(await loadProxies());
     } catch (err) {
-      setError(err instanceof Error ? err.message : "代理池读取失败");
+      setError(err instanceof Error ? err.message : tr("代理池读取失败"));
     } finally {
       setLoading(false);
     }
@@ -101,18 +102,18 @@ export function ProxiesTab() {
 
   async function doImport() {
     if (!rawText.trim()) {
-      toast("先粘贴代理列表", true);
+      toast(tr("先粘贴代理列表"), true);
       return;
     }
     setImporting(true);
     try {
       const res = await importProxies(rawText, protocol, region);
-      toast(`已导入：新增 ${res.added ?? 0} · 更新 ${res.updated ?? 0}`);
+      toast(tr("已导入：新增 {0} · 更新 {1}", res.added ?? 0, res.updated ?? 0));
       setImportOpen(false);
       setRawText("");
       await load();
     } catch (err) {
-      toast(err instanceof Error ? err.message : "导入失败", true);
+      toast(err instanceof Error ? err.message : tr("导入失败"), true);
     } finally {
       setImporting(false);
     }
@@ -121,10 +122,10 @@ export function ProxiesTab() {
   async function doBatch() {
     try {
       await checkBatch({ limit: 0, concurrency: 6 });
-      toast("已开始全量测活");
+      toast(tr("已开始全量测活"));
       await poll();
     } catch (err) {
-      toast(err instanceof Error ? err.message : "启动测活失败", true);
+      toast(err instanceof Error ? err.message : tr("启动测活失败"), true);
     }
   }
 
@@ -132,10 +133,10 @@ export function ProxiesTab() {
     setCheckingId(id);
     try {
       const res = await checkOne(id);
-      toast(res.ok ? `可用${res.latency_ms ? ` · ${Math.round(res.latency_ms)}ms` : ""}` : res.error || "不可用", !res.ok);
+      toast(res.ok ? tr("可用{0}", res.latency_ms ? ` · ${Math.round(res.latency_ms)}ms` : "") : res.error || tr("不可用"), !res.ok);
       await load();
     } catch (err) {
-      toast(err instanceof Error ? err.message : "测活失败", true);
+      toast(err instanceof Error ? err.message : tr("测活失败"), true);
     } finally {
       setCheckingId("");
     }
@@ -143,30 +144,30 @@ export function ProxiesTab() {
 
   async function doClear(onlyFailed: boolean) {
     const ok = await confirm({
-      title: onlyFailed ? "清理全部失败条目？" : "清空整个代理池？",
-      text: onlyFailed ? "仅移除状态为失败或错误的条目。" : "所有代理配置都会被移除，无法撤销。",
-      okText: onlyFailed ? "清理失败项" : "全部清空",
+      title: onlyFailed ? tr("清理全部失败条目？") : tr("清空整个代理池？"),
+      text: onlyFailed ? tr("仅移除状态为失败或错误的条目。") : tr("所有代理配置都会被移除，无法撤销。"),
+      okText: onlyFailed ? tr("清理失败项") : tr("全部清空"),
       tone: "danger",
     });
     if (!ok) return;
     try {
       const res = await clearProxies(onlyFailed);
-      toast(`已移除 ${res.removed} 条`);
+      toast(tr("已移除 {0} 条", res.removed));
       await load();
     } catch (err) {
-      toast(err instanceof Error ? err.message : "清理失败", true);
+      toast(err instanceof Error ? err.message : tr("清理失败"), true);
     }
   }
 
   async function doRemove(id: string, label: string) {
-    const ok = await confirm({ title: `删除 ${label}？`, text: "该代理条目会从池中移除。", okText: "删除", tone: "danger" });
+    const ok = await confirm({ title: tr("删除 {0}？", label), text: tr("该代理条目会从池中移除。"), okText: tr("删除"), tone: "danger" });
     if (!ok) return;
     try {
       await removeProxy(id);
-      toast("已删除");
+      toast(tr("已删除"));
       await load();
     } catch (err) {
-      toast(err instanceof Error ? err.message : "删除失败", true);
+      toast(err instanceof Error ? err.message : tr("删除失败"), true);
     }
   }
 
@@ -175,24 +176,24 @@ export function ProxiesTab() {
   return (
     <div className="flex flex-col gap-2.5">
       <Panel
-        title="代理池"
+        title={tr("代理池")}
         extra={
           <span className="flex flex-wrap items-center gap-1.5">
             <Button size="sm" onClick={() => void load()} disabled={loading}>
               <RefreshCw size={12} strokeWidth={1.7} className={loading ? "animate-spin" : undefined} />
-              刷新
+              {tr("刷新")}
             </Button>
             <Button size="sm" onClick={() => setImportOpen(true)}>
               <Plus size={12} strokeWidth={1.7} />
-              导入
+              {tr("导入")}
             </Button>
             <Button size="sm" onClick={() => void doBatch()} disabled={Boolean(batch?.running)}>
               <Gauge size={12} strokeWidth={1.7} />
-              {batch?.running ? "测活中…" : "全量测活"}
+              {batch?.running ? tr("测活中…") : tr("全量测活")}
             </Button>
             <Button size="sm" onClick={() => void doClear(true)}>
               <Eraser size={12} strokeWidth={1.7} />
-              清理失败
+              {tr("清理失败")}
             </Button>
           </span>
         }
@@ -206,10 +207,10 @@ export function ProxiesTab() {
 
         <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
           {[
-            ["条目", String(stats.total), ""],
-            ["可用", String(stats.ok), "text-teal"],
-            ["失败", String(stats.failed), "text-danger"],
-            ["待测", String(stats.pending), ""],
+            [tr("条目"), String(stats.total), ""],
+            [tr("可用"), String(stats.ok), "text-teal"],
+            [tr("失败"), String(stats.failed), "text-danger"],
+            [tr("待测"), String(stats.pending), ""],
           ].map(([label, value, tone]) => (
             <div key={label} className="rounded-md border border-line bg-panel2 px-2.5 py-2">
               <div className="text-[9.5px] text-tx3">{label}</div>
@@ -223,8 +224,8 @@ export function ProxiesTab() {
             <div className="flex items-center gap-2 text-[10px] text-tx2">
               <span className="flex-1">
                 {batch?.running
-                  ? `测活中 ${batch.checked}/${batch.total}${batch.current ? ` · ${batch.current}` : ""}`
-                  : `上次测活：成功 ${batch?.ok_count ?? 0} · 失败 ${batch?.fail_count ?? 0}`}
+                  ? tr("测活中 {0}/{1}{2}", batch.checked, batch.total, batch.current ? ` · ${batch.current}` : "")
+                  : tr("上次测活：成功 {0} · 失败 {1}", batch?.ok_count ?? 0, batch?.fail_count ?? 0)}
               </span>
               <span className="font-mono text-tx3">{progress}%</span>
             </div>
@@ -240,7 +241,7 @@ export function ProxiesTab() {
 
         {!!data.slots.length && (
           <div className="mt-2.5 flex flex-wrap items-center gap-1.5 text-[9.5px] text-tx3">
-            <span>已分配槽位</span>
+            <span>{tr("已分配槽位")}</span>
             {data.slots.map((s, i) => (
               <span key={`${s.slot_id ?? i}`} className="rounded border border-line px-1.5 py-0.5 font-mono">
                 {s.slot_id ?? `slot${i}`}
@@ -250,17 +251,18 @@ export function ProxiesTab() {
           </div>
         )}
 
-        <div className="mt-2.5 overflow-auto rounded-md border border-line">
+        <p className="mt-2 text-[10px] text-tx3 min-[720px]:hidden">{tr("左右滑动查看代理详情和操作")}</p>
+        <div className="mt-2.5 overflow-x-auto rounded-md border border-line">
           <table className="w-full min-w-[700px] table-fixed border-collapse text-left">
             <thead>
               <tr>
                 {[
-                  ["出口", "30%"],
-                  ["协议", "12%"],
-                  ["地区", "10%"],
-                  ["延迟", "12%"],
-                  ["状态", "12%"],
-                  ["检查", "12%"],
+                  [tr("出口"), "30%"],
+                  [tr("协议"), "12%"],
+                  [tr("地区"), "10%"],
+                  [tr("延迟"), "12%"],
+                  [tr("状态"), "12%"],
+                  [tr("检查"), "12%"],
                   ["", "12%"],
                 ].map(([label, w]) => (
                   <th
@@ -280,7 +282,7 @@ export function ProxiesTab() {
                   <tr key={row.id} className="border-b border-line last:border-0 hover:bg-accent/6">
                     <td className="px-2 py-1.5">
                       <div className="truncate text-[11px] text-tx" title={row.label || row.masked_value}>
-                        {row.label || "未命名"}
+                        {row.label || tr("未命名")}
                       </div>
                       <div className="truncate font-mono text-[9px] text-tx3" title={row.masked_value}>
                         {row.masked_value}
@@ -299,12 +301,12 @@ export function ProxiesTab() {
                       <Pill tone={st.tone}>{st.text}</Pill>
                     </td>
                     <td className="px-2 py-1.5 font-mono text-[9.5px] text-tx3">
-                      {row.checked_at ? fmtRelative(row.checked_at) : "未测"}
+                      {row.checked_at ? fmtRelative(row.checked_at) : tr("未测")}
                     </td>
                     <td className="px-2 py-1.5">
                       <div className="flex justify-end gap-0.5">
                         <IconButton
-                          label={`测活 ${row.label || row.id}`}
+                          label={tr("测活 {0}", row.label || row.id)}
                           onClick={() => void doCheckOne(row.id)}
                           disabled={checkingId === row.id}
                         >
@@ -315,7 +317,7 @@ export function ProxiesTab() {
                           />
                         </IconButton>
                         <IconButton
-                          label={`删除 ${row.label || row.id}`}
+                          label={tr("删除 {0}", row.label || row.id)}
                           onClick={() => void doRemove(row.id, row.label || row.id)}
                           className="hover:bg-danger/12 hover:text-danger"
                         >
@@ -330,11 +332,11 @@ export function ProxiesTab() {
                 <tr>
                   <td colSpan={7}>
                     {loading ? (
-                      <div className="py-7 text-center text-[11px] text-tx3">正在读取代理池…</div>
+                      <div className="py-7 text-center text-[11px] text-tx3">{tr("正在读取代理池…")}</div>
                     ) : (
-                      <EmptyState title="代理池为空" desc="导入 socks5h / http(s) 代理后可以全量测活并分配槽位。">
+                      <EmptyState title={tr("代理池为空")} desc={tr("导入 socks5h / http(s) 代理后可以全量测活并分配槽位。")}>
                         <Button size="sm" onClick={() => setImportOpen(true)}>
-                          导入代理
+                          {tr("导入代理")}
                         </Button>
                       </EmptyState>
                     )}
@@ -349,16 +351,16 @@ export function ProxiesTab() {
       <Dialog
         open={importOpen}
         onClose={() => setImportOpen(false)}
-        title="导入代理"
-        description="每行一条，支持 host:port、user:pass@host:port 或完整 URL；协议与地区按下方默认值补齐。"
+        title={tr("导入代理")}
+        description={tr("每行一条，支持 host:port、user:pass@host:port 或完整 URL；协议与地区按下方默认值补齐。")}
         width={500}
         footer={
           <>
             <Button size="sm" onClick={() => setImportOpen(false)}>
-              取消
+              {tr("取消")}
             </Button>
             <Button size="sm" variant="primary" onClick={() => void doImport()} disabled={importing}>
-              {importing ? "导入中…" : "开始导入"}
+              {importing ? tr("导入中…") : tr("开始导入")}
             </Button>
           </>
         }
@@ -370,17 +372,17 @@ export function ProxiesTab() {
             onChange={(e) => setRawText(e.target.value)}
             placeholder={"1.2.3.4:1080\nuser:pass@5.6.7.8:8080\nsocks5h://user:pass@9.9.9.9:1080"}
             className="font-mono text-[10.5px]"
-            aria-label="代理列表"
+            aria-label={tr("代理列表")}
           />
           <div className="flex flex-wrap items-center gap-2">
-            <span className="text-[10px] text-tx3">协议</span>
+            <span className="text-[10px] text-tx3">{tr("协议")}</span>
             <Segment value={protocol} onChange={setProtocol} options={PROTOCOLS} />
-            <span className="text-[10px] text-tx3">地区</span>
+            <span className="text-[10px] text-tx3">{tr("地区")}</span>
             <Input
               value={region}
               onChange={(e) => setRegion(e.target.value)}
               className="w-[90px]"
-              aria-label="默认地区"
+              aria-label={tr("默认地区")}
             />
           </div>
         </div>

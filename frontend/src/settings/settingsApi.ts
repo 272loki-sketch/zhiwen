@@ -113,14 +113,24 @@ export function removeProvider(id: string) {
   return del<{ deleted: boolean }>(`/api/providers/${encodeURIComponent(id)}`);
 }
 
+export function setDefaultProvider(id: string) {
+  return post<{ ok: boolean }>(`/api/providers/${encodeURIComponent(id)}/default`);
+}
+
 export function testProvider(id: string) {
   return post<{ ok?: boolean; latency_ms?: number; model?: string; reply?: string }>(
     `/api/providers/${encodeURIComponent(id)}/test`
   );
 }
 
+export interface ProviderModel {
+  id: string;
+  label: string;
+  max_output_tokens?: number;
+}
+
 export function fetchModels(payload: { id?: string; protocol: string; base_url: string; api_key?: string }) {
-  return post<{ count: number; models: string[] }>("/api/providers/fetch-models", payload);
+  return post<{ count: number; models: ProviderModel[] }>("/api/providers/fetch-models", payload);
 }
 
 export async function loadProxies(): Promise<ProxiesPayload> {

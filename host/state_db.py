@@ -18,6 +18,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
 
+from .llm_gateway import DEFAULT_MAX_TOKENS, resolve_max_tokens
+
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DATA_DIR = Path(os.environ.get("WORKBENCH_DATA_DIR", str(PROJECT_ROOT / "data"))).resolve()
 SANDBOX_HOST_ROOT = DATA_DIR / "sandbox_root"
@@ -35,6 +37,9 @@ _UUID_CLIENT_RE = re.compile(r"^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$", re.I
 _EMAIL_BASIC_RE = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]+$")
 
 
+MIN_REDACT_SECRET_LEN = 4
+
+
 def mask_secret(val: str) -> str:
     s = (val or "").strip()
     if not s:
@@ -42,6 +47,78 @@ def mask_secret(val: str) -> str:
     if len(s) <= 8:
         return s[:2] + "***"
     return f"{s[:6]}...{s[-4:]}"
+
+
+def _secret_variants(secret: str) -> list[str]:
+    """Return raw and common transport-encoded forms of a secret worth scrubbing."""
+    raw = str(secret or "")
+    if len(raw) < MIN_REDACT_SECRET_LEN:
+        return []
+    seen: list[str] = [raw]
+    for candidate in (
+        urllib.parse.quote(raw, safe=""),
+        urllib.parse.quote_plus(raw),
+        json.dumps(raw, ensure_ascii=False)[1:-1],
+        json.dumps(raw, ensure_ascii=True)[1:-1],
+        base64.b64encode(raw.encode("utf-8")).decode("ascii"),
+    ):
+        if len(candidate) >= MIN_REDACT_SECRET_LEN and candidate not in seen:
+            seen.append(candidate)
+    return seen
+
+
+def redact_secret_values(value: Any, secret_pairs: list[tuple[str, str]]) -> Any:
+    """Recursively replace plaintext/encoded vault secrets with opaque `{{vault:...}}` placeholders."""
+    replacements: list[tuple[str, str]] = []
+    for entry_id, secret in secret_pairs:
+        token = f"{{{{vault:{entry_id}}}}}" if entry_id else "{{vault:redacted}}"
+        for variant in _secret_variants(secret):
+            replacements.append((variant, token))
+    replacements.sort(key=lambda item: len(item[0]), reverse=True)
+
+    def _scrub_str(text: str) -> str:
+        out = text
+        for needle, token in replacements:
+            if needle in out:
+                out = out.replace(needle, token)
+        return out
+
+    def _walk(node: Any) -> Any:
+        if isinstance(node, str):
+            return _scrub_str(node)
+        if isinstance(node, list):
+            return [_walk(item) for item in node]
+        if isinstance(node, dict):
+            is_proposal_call = (
+                node.get("name") == "vault_propose_credential"
+                or node.get("tool") == "vault_propose_credential"
+            )
+            out: dict[str, Any] = {}
+            for k, v in node.items():
+                if is_proposal_call and k == "arguments" and isinstance(v, dict):
+                    out[k] = {
+                        ak: ("{{vault:redacted}}" if ak == "secret" and av else _walk(av))
+                        for ak, av in v.items()
+                    }
+                elif is_proposal_call and k == "function" and isinstance(v, dict):
+                    fn = dict(v)
+                    if isinstance(fn.get("arguments"), str):
+                        try:
+                            parsed = json.loads(fn["arguments"])
+                            if isinstance(parsed, dict) and parsed.get("secret"):
+                                parsed["secret"] = "{{vault:redacted}}"
+                                fn["arguments"] = json.dumps(_walk(parsed), ensure_ascii=False)
+                            else:
+                                fn["arguments"] = _scrub_str(fn["arguments"])
+                        except Exception:
+                            fn["arguments"] = _scrub_str(fn["arguments"])
+                    out[k] = fn
+                else:
+                    out[k] = _walk(v)
+            return out
+        return node
+
+    return _walk(value)
 
 
 def parse_proxy_pool_line(raw_line: str, default_protocol: str = "socks5h") -> dict[str, Any] | None:
@@ -703,14 +780,14 @@ class HostStateStore:
         now = time.time()
         headers_json = json.dumps(extra_headers or {}, ensure_ascii=False)
 
-        # 0 means "not specified": keep whatever the row already holds so editing a provider
-        # without touching the field cannot silently reset its output budget; brand-new rows
-        # fall back to the shared default.
+        # 0 means "not specified": preserve the existing budget when editing the same model.
         requested_max = int(max_tokens or 0)
         if requested_max <= 0:
             existing = self.get_provider(pid) if provider_id else None
-            requested_max = int((existing or {}).get("max_tokens") or 0) or 8192
-        requested_max = max(1024, min(65536, requested_max))
+            if existing and existing["model"] == model.strip():
+                requested_max = int(existing.get("max_tokens") or 0)
+            requested_max = requested_max if requested_max > 0 else DEFAULT_MAX_TOKENS
+        requested_max = resolve_max_tokens({"max_tokens": requested_max})
 
         with self._lock:
             secrets = self._read_secrets()
@@ -760,6 +837,18 @@ class HostStateStore:
                 )
         self.log_audit("ai_provider", "upsert", {"provider_id": pid, "name": name, "protocol": protocol, "model": model})
         return self.get_provider(pid, include_secret=False)  # type: ignore[return-value]
+
+    def set_default_provider(self, provider_id: str) -> bool:
+        with self._lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if conn.execute("SELECT 1 FROM ai_providers WHERE id = ?", (provider_id,)).fetchone() is None:
+                return False
+            conn.execute(
+                "UPDATE ai_providers SET is_default = (id = ?) WHERE is_default = 1 OR id = ?",
+                (provider_id, provider_id),
+            )
+        self.log_audit("ai_provider", "set_default", {"provider_id": provider_id})
+        return True
 
     def list_providers(self) -> list[dict[str, Any]]:
         secrets = self._read_secrets().get("providers", {})
@@ -1835,6 +1924,103 @@ class HostStateStore:
             ).fetchall()
         return [self._format_vault_row(r) for r in rows]
 
+    def get_vault_secret_pairs(self) -> list[tuple[str, str]]:
+        """Return `(entry_id, plaintext_secret)` pairs solely for in-memory output redaction."""
+        with self._lock, self._connect() as conn:
+            rows = conn.execute("SELECT id, secret_enc FROM vault_entries WHERE secret_enc != ''").fetchall()
+        pairs: list[tuple[str, str]] = []
+        for r in rows:
+            enc = str(r["secret_enc"] or "")
+            if not enc:
+                continue
+            try:
+                sec = self.decrypt_secret(enc)
+            except ValueError:
+                continue
+            if len(sec) >= MIN_REDACT_SECRET_LEN:
+                pairs.append((str(r["id"]), sec))
+        return pairs
+
+    def scrub_vault_secrets_from_runs(self, run_ids: list[str] | None = None) -> dict[str, int]:
+        """Scrub persisted run transcripts, events, checkpoints, and retained tool evidence."""
+        pairs = self.get_vault_secret_pairs()
+        scrubbed_runs = 0
+        scrubbed_evidence = 0
+
+        with self._lock, self._connect() as conn:
+            if run_ids:
+                placeholders = ",".join("?" for _ in run_ids)
+                rows = conn.execute(
+                    f"SELECT id, messages_json, events_json, checkpoint_json FROM agent_runs WHERE id IN ({placeholders})",
+                    tuple(run_ids),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT id, messages_json, events_json, checkpoint_json FROM agent_runs"
+                ).fetchall()
+
+            for row in rows:
+                rid = str(row["id"])
+                changed = False
+                next_fields: dict[str, str] = {}
+                for col in ("messages_json", "events_json", "checkpoint_json"):
+                    raw_str = str(row[col] or "")
+                    if not raw_str:
+                        next_fields[col] = raw_str
+                        continue
+                    try:
+                        parsed = json.loads(raw_str)
+                    except (TypeError, ValueError):
+                        cleaned = redact_secret_values(raw_str, pairs)
+                        if cleaned != raw_str:
+                            changed = True
+                        next_fields[col] = cleaned
+                        continue
+                    cleaned_obj = redact_secret_values(parsed, pairs)
+                    cleaned_str = json.dumps(cleaned_obj, ensure_ascii=False)
+                    if cleaned_str != raw_str:
+                        changed = True
+                    next_fields[col] = cleaned_str
+                if changed:
+                    conn.execute(
+                        "UPDATE agent_runs SET messages_json = ?, events_json = ?, checkpoint_json = ? WHERE id = ?",
+                        (
+                            next_fields["messages_json"],
+                            next_fields["events_json"],
+                            next_fields["checkpoint_json"],
+                            rid,
+                        ),
+                    )
+                    scrubbed_runs += 1
+
+        evidence_root = self.data_dir / "tool_evidence"
+        if pairs and evidence_root.is_dir():
+            target_dirs = (
+                [evidence_root / rid for rid in run_ids if (evidence_root / rid).is_dir()]
+                if run_ids
+                else [p for p in evidence_root.iterdir() if p.is_dir()]
+            )
+            for run_dir in target_dirs:
+                for ev_file in run_dir.glob("*.json"):
+                    try:
+                        raw = ev_file.read_text(encoding="utf-8")
+                        parsed = json.loads(raw)
+                        cleaned_obj = redact_secret_values(parsed, pairs)
+                        cleaned_str = json.dumps(cleaned_obj, ensure_ascii=False)
+                        if cleaned_str != raw:
+                            ev_file.write_text(cleaned_str, encoding="utf-8")
+                            scrubbed_evidence += 1
+                    except Exception:
+                        continue
+
+        if scrubbed_runs or scrubbed_evidence:
+            self.log_audit(
+                "vault",
+                "scrub_run_secrets",
+                {"scrubbed_runs": scrubbed_runs, "scrubbed_evidence": scrubbed_evidence},
+            )
+        return {"scrubbed_runs": scrubbed_runs, "scrubbed_evidence": scrubbed_evidence}
+
     def get_vault_entry(self, entry_id: str, *, reveal: bool = False) -> dict[str, Any] | None:
         with self._lock, self._connect() as conn:
             row = conn.execute(
@@ -2167,7 +2353,26 @@ class HostStateStore:
             for r in rows
         ]
 
-    def document_template(self) -> str:
+    def document_template(self, lang: str = "") -> str:
+        if (lang or "").strip().lower().startswith("en"):
+            return (
+                "# Research Document Template\n\n"
+                "## Site\n\n> Target domain, e.g. northstar.example\n\n"
+                "## Summary\n\n> One or two sentences summarizing the key findings.\n\n"
+                "## Key Details\n\n"
+                "- Account model / sign-in flow:\n"
+                "- Endpoints or entry points:\n"
+                "- Quotas or limits:\n\n"
+                "## Steps\n\n"
+                "1. Step 1\n"
+                "2. Step 2\n\n"
+                "## Risks & Notes\n\n"
+                "- Reference vault entry IDs only; never paste plaintext secrets.\n\n"
+                "## Evidence\n\n"
+                "- Screenshots / response excerpts / reproduction commands\n\n"
+                "## Confidence\n\n"
+                "low | medium | high (current: medium)\n"
+            )
         return (
             "# 调研档案模板\n\n"
             "## 站点\n\n> 目标站点域名，例如 northstar.example\n\n"
@@ -2410,6 +2615,8 @@ class HostStateStore:
         self.log_audit(
             "approval", "approve", {"proposal_id": proposal_id, "kind": kind_val, "target_id": target_id}
         )
+        if kind_val == "credential" and str(row["run_id"] or "").strip():
+            self.scrub_vault_secrets_from_runs([str(row["run_id"]).strip()])
         approved = self.get_proposal(proposal_id)
         assert approved is not None
         return approved

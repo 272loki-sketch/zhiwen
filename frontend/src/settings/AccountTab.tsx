@@ -1,3 +1,4 @@
+import { tr } from "@/i18n";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { LogOut, RefreshCw, ShieldAlert, ShieldCheck } from "lucide-react";
 import { Button, EmptyState, Input, Panel, Pill } from "@/components/ui/primitives";
@@ -7,11 +8,11 @@ import { fmtRelative } from "@/lib/format";
 import { changePassword, loadSessions, revokeOthers, revokeSession, type AuthSession } from "./settingsApi";
 
 function passwordIssue(password: string): string {
-  if (password.length < 12) return "至少 12 位";
-  if (!/[a-z]/.test(password)) return "需要小写字母";
-  if (!/[A-Z]/.test(password)) return "需要大写字母";
-  if (!/[0-9]/.test(password)) return "需要数字";
-  if (!/[^A-Za-z0-9]/.test(password)) return "需要符号";
+  if (password.length < 12) return tr("至少 12 位");
+  if (!/[a-z]/.test(password)) return tr("需要小写字母");
+  if (!/[A-Z]/.test(password)) return tr("需要大写字母");
+  if (!/[0-9]/.test(password)) return tr("需要数字");
+  if (!/[^A-Za-z0-9]/.test(password)) return tr("需要符号");
   return "";
 }
 
@@ -45,7 +46,7 @@ export function AccountTab() {
       setSessions(res.sessions);
       setCurrentId(res.currentId);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "会话列表读取失败");
+      setError(err instanceof Error ? err.message : tr("会话列表读取失败"));
     } finally {
       setLoading(false);
     }
@@ -55,7 +56,7 @@ export function AccountTab() {
     void load();
   }, [load]);
 
-  const issue = useMemo(() => passwordIssue(newPassword), [newPassword]);
+  const issue = passwordIssue(newPassword);
   const strength = useMemo(() => strengthOf(newPassword), [newPassword]);
   const mismatch = retype.length > 0 && retype !== newPassword;
   const canSubmit = Boolean(oldPassword) && !issue && !mismatch && retype === newPassword && !saving;
@@ -65,13 +66,13 @@ export function AccountTab() {
     setSaving(true);
     try {
       await changePassword(oldPassword, newPassword);
-      toast("密码已更新");
+      toast(tr("密码已更新"));
       setOldPassword("");
       setNewPassword("");
       setRetype("");
       await load();
     } catch (err) {
-      toast(err instanceof Error ? err.message : "修改密码失败", true);
+      toast(err instanceof Error ? err.message : tr("修改密码失败"), true);
     } finally {
       setSaving(false);
     }
@@ -79,44 +80,44 @@ export function AccountTab() {
 
   async function doRevoke(session: AuthSession) {
     const ok = await confirm({
-      title: "踢出该登录会话？",
-      text: `${session.ip || "未知 IP"} 上的会话会立即失效，需要重新登录。`,
-      okText: "踢出",
+      title: tr("踢出该登录会话？"),
+      text: tr("{0} 上的会话会立即失效，需要重新登录。", session.ip || tr("未知 IP")),
+      okText: tr("踢出"),
       tone: "danger",
     });
     if (!ok) return;
     try {
       await revokeSession(session.id);
-      toast("已踢出该会话");
+      toast(tr("已踢出该会话"));
       await load();
     } catch (err) {
-      toast(err instanceof Error ? err.message : "操作失败", true);
+      toast(err instanceof Error ? err.message : tr("操作失败"), true);
     }
   }
 
   async function doRevokeOthers() {
     const ok = await confirm({
-      title: "踢出其他所有设备？",
-      text: "除当前浏览器外的登录会话都会失效。",
-      okText: "全部踢出",
+      title: tr("踢出其他所有设备？"),
+      text: tr("除当前浏览器外的登录会话都会失效。"),
+      okText: tr("全部踢出"),
       tone: "danger",
     });
     if (!ok) return;
     try {
       const res = await revokeOthers();
-      toast(`已踢出 ${res.revoked} 个会话`);
+      toast(tr("已踢出 {0} 个会话", res.revoked));
       await load();
     } catch (err) {
-      toast(err instanceof Error ? err.message : "操作失败", true);
+      toast(err instanceof Error ? err.message : tr("操作失败"), true);
     }
   }
 
   return (
     <div className="flex flex-col gap-2.5">
-      <Panel title="修改密码" extra="至少 12 位，混合大小写、数字与符号">
+      <Panel title={tr("修改密码")} extra={tr("至少 12 位，混合大小写、数字与符号")}>
         <div className="grid gap-2 sm:grid-cols-3">
           <label className="flex flex-col gap-1 text-[10px] text-tx3">
-            当前密码
+            {tr("当前密码")}
             <Input
               type="password"
               value={oldPassword}
@@ -126,23 +127,23 @@ export function AccountTab() {
             />
           </label>
           <label className="flex flex-col gap-1 text-[10px] text-tx3">
-            新密码
+            {tr("新密码")}
             <Input
               type="password"
               value={newPassword}
               onChange={(e) => setNewPassword(e.target.value)}
               autoComplete="new-password"
-              placeholder="至少 12 位"
+              placeholder={tr("至少 12 位")}
             />
           </label>
           <label className="flex flex-col gap-1 text-[10px] text-tx3">
-            确认新密码
+            {tr("确认新密码")}
             <Input
               type="password"
               value={retype}
               onChange={(e) => setRetype(e.target.value)}
               autoComplete="new-password"
-              placeholder="再输一次"
+              placeholder={tr("再输一次")}
             />
           </label>
         </div>
@@ -158,25 +159,25 @@ export function AccountTab() {
             ))}
           </div>
           <span className="text-[9.5px] text-tx3">
-            {newPassword ? (issue || (mismatch ? "两次输入不一致" : "符合要求")) : "等待输入"}
+            {newPassword ? (issue || (mismatch ? tr("两次输入不一致") : tr("符合要求"))) : tr("等待输入")}
           </span>
           <Button size="sm" variant="primary" onClick={() => void submitPassword()} disabled={!canSubmit}>
-            {saving ? "保存中…" : "保存"}
+            {saving ? tr("保存中…") : tr("保存")}
           </Button>
         </div>
       </Panel>
 
       <Panel
-        title="登录会话"
+        title={tr("登录会话")}
         extra={
           <span className="flex items-center gap-1.5">
             <Button size="sm" onClick={() => void load()} disabled={loading}>
               <RefreshCw size={12} strokeWidth={1.7} className={loading ? "animate-spin" : undefined} />
-              刷新
+              {tr("刷新")}
             </Button>
             <Button size="sm" onClick={() => void doRevokeOthers()} disabled={sessions.length <= 1}>
               <LogOut size={12} strokeWidth={1.7} />
-              踢出其他设备
+              {tr("踢出其他设备")}
             </Button>
           </span>
         }
@@ -197,25 +198,25 @@ export function AccountTab() {
                 </span>
                 <div className="min-w-0 flex-1">
                   <div className="truncate text-[11px] text-tx" title={s.ua}>
-                    {s.ip || "未知 IP"}
+                    {s.ip || tr("未知 IP")}
                     <span className="ml-1.5 font-mono text-[9.5px] text-tx3">{s.id}</span>
                   </div>
                   <div className="truncate text-[9.5px] text-tx3" title={s.ua}>
-                    {fmtRelative(s.last_seen_at)}活跃 · 到期 {fmtRelative(s.expires_at)}
+                    {tr("{0}活跃 · 到期 {1}", fmtRelative(s.last_seen_at), fmtRelative(s.expires_at))}
                   </div>
                 </div>
                 {isCurrent ? (
-                  <Pill tone="ok">当前</Pill>
+                  <Pill tone="ok">{tr("当前")}</Pill>
                 ) : (
                   <Button size="sm" onClick={() => void doRevoke(s)}>
-                    踢出
+                    {tr("踢出")}
                   </Button>
                 )}
               </div>
             );
           })
         ) : (
-          <EmptyState title={loading ? "正在读取会话…" : "没有活跃会话"} desc="登录后会在这里显示设备与到期时间。" />
+          <EmptyState title={loading ? tr("正在读取会话…") : tr("没有活跃会话")} desc={tr("登录后会在这里显示设备与到期时间。")} />
         )}
       </Panel>
       {confirmNode}

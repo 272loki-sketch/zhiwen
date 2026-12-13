@@ -1,3 +1,4 @@
+import { tr } from "@/i18n";
 import { useCallback, useEffect, useState } from "react";
 import {
   ArrowDownToLine,
@@ -52,19 +53,20 @@ function RuntimeCard({
       <header className="flex items-center gap-2">
         <h3 className="flex-1 text-[12px] font-semibold">{title}</h3>
         {running ? (
-          <Pill tone="warn">{status?.phase || "处理中"}</Pill>
+          <Pill tone="warn">{status?.phase || tr("处理中")}</Pill>
         ) : (
-          <Pill tone={installed ? "ok" : "err"}>{installed ? "已安装" : "未安装"}</Pill>
+          <Pill tone={installed ? "ok" : "err"}>{installed ? tr("已安装") : tr("未安装")}</Pill>
         )}
       </header>
       <p className="mt-1 text-[10.5px] leading-relaxed text-tx3">
         {loading
-          ? "正在读取状态…"
+          ? tr("正在读取状态…")
           : status
-            ? `版本 ${status.version || "—"}${status.latest_version ? ` · 最新 ${status.latest_version}` : ""}${
-                status.update_available ? " · 有可用更新" : ""
-              }`
-            : "状态不可用"}
+            ? tr("版本 {0}{1}{2}", status.version || "—",
+                status.latest_version && (!installed || status.update_available) ? tr(" · 最新 {0}", status.latest_version) : "",
+                status.update_available ? tr(" · 有可用更新") : ""
+              )
+            : tr("状态不可用")}
       </p>
       {running && (
         <div className="mt-2 h-[3px] overflow-hidden rounded-full bg-accent/15">
@@ -78,16 +80,16 @@ function RuntimeCard({
       <div className="mt-2 flex flex-wrap gap-1.5">
         <Button size="sm" onClick={onInstall} disabled={running}>
           <ArrowDownToLine size={12} strokeWidth={1.7} />
-          {installed ? "更新" : "安装"}
+          {installed ? tr("更新") : tr("安装")}
         </Button>
         <Button size="sm" onClick={onRepair} disabled={running}>
           <Wrench size={12} strokeWidth={1.7} />
-          修复
+          {tr("修复")}
         </Button>
         {onLog && (
           <Button size="sm" onClick={onLog}>
             <FileClock size={12} strokeWidth={1.7} />
-            日志
+            {tr("日志")}
           </Button>
         )}
       </div>
@@ -142,9 +144,9 @@ export function RuntimesTab() {
       setApp(st);
       // 同步全局状态，让导航红点与这里保持一致
       await checkShared(true);
-      toast(st.update_available ? `发现新版本 ${st.latest_version}` : "已是最新版本");
+      toast(st.update_available ? tr("发现新版本 {0}", st.latest_version) : tr("已是最新版本"));
     } catch (err) {
-      toast(err instanceof Error ? err.message : "检查更新失败", true);
+      toast(err instanceof Error ? err.message : tr("检查更新失败"), true);
     } finally {
       setBusy("");
     }
@@ -152,19 +154,19 @@ export function RuntimesTab() {
 
   async function doUpdate() {
     const ok = await confirm({
-      title: "应用更新？",
-      text: "更新会下载发布包并重启服务，正在运行的会话会被中断。",
-      okText: "开始更新",
+      title: tr("应用更新？"),
+      text: tr("更新会下载发布包并重启服务，正在运行的会话会被中断。"),
+      okText: tr("开始更新"),
       tone: "primary",
     });
     if (!ok) return;
     setBusy("update");
     try {
       const res = await applyUpdate(false);
-      toast(res.message || "已开始更新");
+      toast(res.message || tr("已开始更新"));
       await load();
     } catch (err) {
-      toast(err instanceof Error ? err.message : "更新失败", true);
+      toast(err instanceof Error ? err.message : tr("更新失败"), true);
     } finally {
       setBusy("");
     }
@@ -172,19 +174,19 @@ export function RuntimesTab() {
 
   async function doRollback() {
     const ok = await confirm({
-      title: "回滚到上一个版本？",
-      text: "会切回上一个已安装的发布版本并重启服务。",
-      okText: "回滚",
+      title: tr("回滚到上一个版本？"),
+      text: tr("会切回上一个已安装的发布版本并重启服务。"),
+      okText: tr("回滚"),
       tone: "danger",
     });
     if (!ok) return;
     setBusy("rollback");
     try {
       const res = await rollback(false);
-      toast(res.message || "已开始回滚");
+      toast(res.message || tr("已开始回滚"));
       await load();
     } catch (err) {
-      toast(err instanceof Error ? err.message : "回滚失败", true);
+      toast(err instanceof Error ? err.message : tr("回滚失败"), true);
     } finally {
       setBusy("");
     }
@@ -194,9 +196,9 @@ export function RuntimesTab() {
     try {
       const res = await changelog();
       const text = String(res.content ?? res.text ?? "");
-      setChange({ text: text || "更新记录为空。", current: res.current ?? "", at: Date.now() });
+      setChange({ text: text || tr("更新记录为空。"), current: res.current ?? "", at: Date.now() });
     } catch (err) {
-      toast(err instanceof Error ? err.message : "读取更新记录失败", true);
+      toast(err instanceof Error ? err.message : tr("读取更新记录失败"), true);
     }
   }
 
@@ -204,10 +206,10 @@ export function RuntimesTab() {
     setBusy(`${kind}:${action}`);
     try {
       const res = kind === "camoufox" ? await camoufoxAction(action) : await reaAction(action);
-      toast(res.message || (action === "install" ? "已开始安装/更新" : "已开始修复"));
+      toast(res.message || (action === "install" ? tr("已开始安装/更新") : tr("已开始修复")));
       await load();
     } catch (err) {
-      toast(err instanceof Error ? err.message : "操作失败", true);
+      toast(err instanceof Error ? err.message : tr("操作失败"), true);
     } finally {
       setBusy("");
     }
@@ -216,9 +218,9 @@ export function RuntimesTab() {
   async function showReaLog() {
     try {
       const res = await reaLog();
-      setLogText((res.log ?? []).join("\n") || res.message || "暂无日志");
+      setLogText((res.log ?? []).join("\n") || res.message || tr("暂无日志"));
     } catch (err) {
-      toast(err instanceof Error ? err.message : "读取日志失败", true);
+      toast(err instanceof Error ? err.message : tr("读取日志失败"), true);
     }
   }
 
@@ -230,47 +232,47 @@ export function RuntimesTab() {
     <div className="flex flex-col gap-2.5">
       <section className="rounded-[9px] border border-line bg-panel px-3 py-2.5">
         <header className="flex flex-wrap items-center gap-2">
-          <h3 className="flex-1 text-[12px] font-semibold">版本与环境</h3>
+          <h3 className="flex-1 text-[12px] font-semibold">{tr("版本与环境")}</h3>
           <Pill tone={version ? "ok" : "idle"}>{version ? `v${version.replace(/^v/, "")}` : "—"}</Pill>
           {hasUpdate && (
             <span
               className="inline-flex h-[21px] items-center gap-1 rounded-md border border-danger/30 bg-danger/12 px-2 text-[10px] font-semibold text-danger"
-              title={latest ? `最新版本 ${latest}` : "有新版本可更新"}
+              title={latest ? tr("最新版本 {0}", latest) : tr("有新版本可更新")}
             >
               <span className="h-[5px] w-[5px] rounded-full bg-danger" />
-              新版本
+              {tr("新版本")}
             </span>
           )}
         </header>
         <p className="mt-1 text-[10.5px] leading-relaxed text-tx3">
-          运行模式 {app?.runtime_mode || "overlay"} · 最新 {latest || "未知"}
-          {hasUpdate ? " · 有可用更新" : ""}
+          {tr("运行模式")} {app?.runtime_mode || "overlay"} {tr("· 最新")} {latest || tr("未知")}
+          {hasUpdate ? tr(" · 有可用更新") : ""}
           {app?.active_code_root ? ` · ${app.active_code_root.split("/").slice(-1)[0]}` : ""}
         </p>
         <div className="mt-2 flex flex-wrap gap-1.5">
           <Button size="sm" variant={hasUpdate ? "primary" : "outline"} onClick={() => void doCheckUpdate()} disabled={busy === "check"}>
             <RefreshCw size={12} strokeWidth={1.7} className={busy === "check" ? "animate-spin" : undefined} />
-            检查更新
+            {tr("检查更新")}
           </Button>
           <Button size="sm" onClick={() => void doUpdate()} disabled={busy === "update"}>
             <ArrowUpCircle size={12} strokeWidth={1.7} />
-            应用更新
+            {tr("应用更新")}
           </Button>
           <Button size="sm" onClick={() => void doRollback()} disabled={busy === "rollback"}>
             <RotateCcw size={12} strokeWidth={1.7} />
-            回滚
+            {tr("回滚")}
           </Button>
           <Button size="sm" onClick={() => void doChangelog()}>
             <FileClock size={12} strokeWidth={1.7} />
-            更新记录
+            {tr("更新记录")}
           </Button>
         </div>
         {change && (
           <div className="mt-2">
             <div className="mb-1 flex items-center gap-2 text-[9.5px] text-tx3">
-              <span>当前 {change.current || "—"}</span>
+              <span>{tr("当前")} {change.current || "—"}</span>
               <span className="flex-1" />
-              <span>{fmtRelative(change.at / 1000)}读取</span>
+              <span>{tr("{0}读取", fmtRelative(change.at / 1000))}</span>
             </div>
             <pre className="max-h-[220px] overflow-auto rounded-md border border-line bg-bg p-2 font-mono text-[9.5px] leading-relaxed whitespace-pre-wrap text-tx2">
               {change.text}
@@ -288,7 +290,7 @@ export function RuntimesTab() {
           onRepair={() => void runRuntime("camoufox", "repair")}
         />
         <RuntimeCard
-          title="REA 还原环境"
+          title={tr("REA 还原环境")}
           status={rea}
           loading={loading}
           onInstall={() => void runRuntime("rea", "install")}
@@ -301,7 +303,7 @@ export function RuntimesTab() {
       {busy === "camoufox:repair" || busy === "rea:repair" ? (
         <p className="flex items-center gap-1.5 text-[10px] text-tx3">
           <Stethoscope size={12} strokeWidth={1.7} />
-          正在修复运行环境，页面会每 15 秒刷新状态。
+          {tr("正在修复运行环境，页面会每 15 秒刷新状态。")}
         </p>
       ) : null}
       {confirmNode}

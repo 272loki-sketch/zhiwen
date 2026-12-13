@@ -1,305 +1,217 @@
 <p align="center">
-  <img src="assets/banner.jpg" alt="jinghong · 翩若惊鸿，落地无声" width="100%" />
-</p>
-
-<h1 align="center">jinghong</h1>
-
-<p align="center">
-  <strong>翩若惊鸿，落地无声</strong><br />
-  面向隐身自动化与逆向研究的隔离工作台
+  <strong>简体中文</strong> · <a href="README.en.md">English</a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/JamesZhaoY/jinghong/releases"><img src="https://img.shields.io/github/v/release/JamesZhaoY/jinghong?style=flat-square&color=6d7cff" alt="Latest Release" /></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-35d39b?style=flat-square" alt="MIT License" /></a>
-  <img src="https://img.shields.io/badge/Python-3.11%2B-3776ab?style=flat-square" alt="Python 3.11+" />
-  <img src="https://img.shields.io/badge/React-19-61dafb?style=flat-square" alt="React 19" />
-  <img src="https://img.shields.io/badge/Docker-3%20Containers-2496ed?style=flat-square" alt="Docker 3 Containers" />
+  <img src="assets/banner.jpg" width="640" alt="jinghong · 翩若惊鸿，落地无声" />
+</p>
+
+<h1 align="center">jinghong · 自托管 AI 工作台</h1>
+
+<p align="center">
+  在浏览器里安排任务、查看执行过程，审核后将结果保存为可复用的文档。
 </p>
 
 <p align="center">
-  <a href="https://jameszhaoy.github.io/jinghong/">在线演示</a> ·
-  <a href="CHANGELOG.md">更新记录</a> ·
-  <a href="#快速启动">快速启动</a> ·
-  <a href="#系统架构">系统架构</a>
+  <a href="https://github.com/JamesZhaoY/jinghong/releases"><img alt="发布版本" src="https://img.shields.io/github/v/release/JamesZhaoY/jinghong?style=flat-square&amp;label=release&amp;color=5865c5" /></a>
+  <a href="https://github.com/JamesZhaoY/jinghong/actions/workflows/ci.yml"><img alt="持续集成" src="https://img.shields.io/github/actions/workflow/status/JamesZhaoY/jinghong/ci.yml?branch=main&amp;style=flat-square&amp;label=CI" /></a>
+  <a href="LICENSE"><img alt="MIT 许可证" src="https://img.shields.io/badge/license-MIT-31766b?style=flat-square" /></a>
+  <a href="#交流与反馈"><img alt="QQ 交流群" src="https://img.shields.io/badge/QQ%E7%BE%A4-1109587710-4f5bd5?style=flat-square" /></a>
 </p>
 
----
+<p align="center">
+  <a href="https://jameszhaoy.github.io/jinghong/"><strong>体验在线演示</strong></a> ·
+  <a href="#快速开始">快速开始</a> ·
+  <a href="#工作台指南">工作台指南</a> ·
+  <a href="#部署与维护">部署与维护</a> ·
+  <a href="#参与开发">参与开发</a> ·
+  <a href="#交流与反馈">交流群</a> ·
+  <a href="#免责声明与许可">免责声明</a> ·
+  <a href="CHANGELOG.md">更新记录</a>
+</p>
 
-## 这是什么
+jinghong 适合需要反复核对执行细节的工作，例如网站功能回归、内部流程自动化和研究记录整理。主对话按步骤实时流式展示模型思考过程、阶段说明与行内工具调用，完成后自动收拢在回复上方；右侧检查器按时间列出每次调用的作用、参数、结果与耗时，并支持按多轮次追踪计划进度与 Token 用量。需要人工判断或密钥授权时，你可以查看实时画面或审批卡片，处理后再继续任务。
 
-`jinghong` 是一套自托管、纯 Docker 部署的 AI 自动化工作台。它把 **隐身浏览器（Camoufox）**、
-**逆向分析引擎（REA）**、**多协议代理池**、**内置双引擎邮箱** 和 **多协议流式大模型编排**
-收进三个职责分离的容器里，你只需要打开一个网页就能指挥一个能自己动手的 Agent：
+桌面端可在同一页并排打开 **6 个会话**。提案、任务文件和执行记录保存在自托管环境中。模型会收到哪些任务内容，取决于你选择的供应商和任务使用的工具。
 
-> 描述目标 → Agent 拆解步骤 → 走协议或开浏览器执行 → 遇到验证码调用视觉辅助 →
-> 拿到结果后提交凭据 / 文档提案 → 你在「待审核」里批准入库。
+> [!TIP]
+> 想先看看界面？[在线演示](https://jameszhaoy.github.io/jinghong/)使用与正式版相同的 React 源码，配有模拟数据和事件回放。浏览演示无需安装 Docker 或配置模型密钥。
 
-执行面默认没有任何公网路由，浏览器画面、代理出口和文件读写全部经过网关与路径校验。
-适合做自有系统测试、授权范围内的安全研究，以及需要可审计执行过程的长链路自动化。
+## 快速开始
 
-> **合规提示**：本项目仅供学习、安全研究与授权范围内的自动化测试。请遵守目标站点的
-> 服务条款与当地法律法规，详见文末[免责声明](#免责声明)。
+准备好 Git、Bash、OpenSSL 和带 Compose v2 的 Docker 环境。仓库已包含编译好的前端，部署时只需构建容器镜像。
 
-## 在线演示
-
-**<https://jameszhaoy.github.io/jinghong/>**
-
-纯静态页面，接口全部由页面内 mock 提供，不连接 Docker、代理、邮箱或任何模型，也不会上传数据。
-它由 CI 从 `web/` 直接构建部署，与真实界面同源，不存在第二份 UI。
-
-## 能力一览
-
-| 模块 | 能力 |
-| :--- | :--- |
-| **AI 编排** | OpenAI Chat / OpenAI Responses / Anthropic Messages / Gemini Native 四协议流式统一；Tool Calling、无限轮次、深度推理流、用量统计、多供应商切换 |
-| **隐身浏览器** | Camoufox 按会话隔离实例、1440×900 实时画面（noVNC）、居中防遮挡点击、受控多 `browser_id` 并发 |
-| **验证码处理** | iframe 内受控驱动（`captcha_driver`）+ 截图视觉辅助（`vision_solve_captcha`）+ 最终人工接管（HITL）三级降级 |
-| **代理** | HTTP / HTTPS / SOCKS5 / SOCKS5h / SOCKS4 / SOCKS4a 导入、批量测活、16 路网关槽位、出口 GeoIP 与指纹原子对齐 |
-| **邮箱** | Microsoft Graph OAuth2 自动轮换 Refresh Token；iCloud IMAP / 隐藏邮箱 / 可选 iCloud Prime；收件箱 + 垃圾箱取件、验证码确定性提取 |
-| **知识沉淀** | 保险库（账号 / 密钥，二次确认与审计）、文档管理（Markdown 研究成果）、待审核（哈希校验的 Agent 提案） |
-| **执行记录** | 29 个内置工具、DAG 计划、重复失败熔断、任务检查点与证据化验收；工具记录集中在右侧面板 |
-| **交付运维** | 免重建镜像热更新、GitHub Release 检查、一键回滚、深浅主题、移动端布局、`⌘K` 命令面板 |
-
-## 界面
-
-八个一级视图，桌面端左侧图标栏 + 会话侧栏，≤820px 自动切换为底部导航与抽屉：
-
-| 视图 | 用途 |
-| :--- | :--- |
-| **首页** | 任务、待审核、知识库与运行环境一屏总览，四盏健康灯 |
-| **工作台** | 多分窗（同页最多 6 个）流式对话、工具卡片、推理链、右侧执行记录与实时画面 |
-| **工作空间** | 浏览 / 预览 / 下载 / 删除 / 清理沙盒文件，按任务隔离目录 |
-| **保险库** | 站点侧栏、类型筛选、密钥单独核对与「立即锁定」 |
-| **文档管理** | 站点研究结果统一为 Markdown，模板新建、引用凭据、导出 |
-| **待审核** | 集中处理凭据与文档提案，展示内容哈希，驳回需填原因 |
-| **邮箱管理** | 双引擎账号导入、租用取件、验证码回填 |
-| **系统设置** | 模型配置、代理配置、版本与环境（热更新 / CHANGELOG）、账户安全 |
-
-快捷键：`⌘K` / `Ctrl+K` 命令面板，`⌘J` / `Ctrl+J` 切换深浅主题，
-`⌘B` / `Ctrl+B` 收起会话侧栏，`⌘F` / `Ctrl+F` 在工作台内查找。
-
-## 系统架构
-
-控制面、网络网关、空气隔离执行面三层分离。执行容器没有公网默认路由，也触碰不到宿主机
-文件系统或 Docker Daemon；所有对外流量、浏览器画面和工具调用都经由内部令牌鉴权的网关桥接。
-
-```mermaid
-flowchart LR
-  User["浏览器 UI :10000"]
-
-  subgraph Host["宿主机持久卷 ./data"]
-    DB["host_state.db / mail_vault.db"]
-    AppRt["app_runtime :ro"]
-    SBRoot["sandbox_root"]
-    Runtimes["camoufox_cache / rea_env"]
-  end
-
-  User -->|HTTP + WS| Web["jinghong-web<br/>FastAPI · 编排 · LLM · 邮箱"]
-  Web -->|内部 RPC + token| GW["jinghong-gateway<br/>RPC · noVNC · 代理槽位"]
-  GW -->|仅 sandbox_net| SB["jinghong-sandbox<br/>Xvfb · Camoufox · REA"]
-  GW -->|egress_net| Net(["目标站点"])
-  Web --- DB
-  Web --- AppRt
-  GW --- AppRt
-  SB --- SBRoot
-  SB --- Runtimes
-```
-
-### 三个容器
-
-| 容器 | 网络 | 职责 | 加固 |
-| :--- | :--- | :--- | :--- |
-| `jinghong-web` | `egress_net` | Web 控制台、AI 编排状态机、多协议 LLM 网关、内置邮箱、运行时下载、SQLite 与 `0600` 密钥库 | `cap_drop: ALL`、`no-new-privileges`、无 `docker.sock` |
-| `jinghong-gateway` | `egress_net` + `sandbox_net` | 内部 RPC 与 noVNC 转发、16 路代理槽位（`:19001–19016`）、出口 GeoIP 探测 | `cap_drop: ALL`、私网 / 回环 / 元数据地址 SSRF 拦截 |
-| `jinghong-sandbox` | 仅 `sandbox_net`（`internal: true`） | Camoufox 隐身浏览器、HAR & JS/WASM 采集、REA MCP 引擎、受限文件与 Python 执行 | 非特权 `uid=1000`、`mem_limit: 4g`、`shm_size: 4gb`、无公网默认路由 |
-
-### 目录结构
-
-```text
-jinghong/
-├── compose.yaml              # 三容器编排与双隔离网络
-├── start.sh / stop.sh        # 一键启停（自动生成随机内网令牌）
-├── VERSION                   # 产品版本号，对接 GitHub Releases
-├── docker/                   # 三个 Dockerfile、依赖清单、指纹工具、Caddy 反代
-├── host/                     # 控制面：app.py、agent_orchestrator.py、llm_gateway.py、
-│                             #   state_db.py、maildesk_bridge.py、app_updater.py …
-├── gateway/                  # RPC / noVNC 桥接与多协议代理池
-├── sandbox/                  # 浏览器驱动、验证码驱动、REA 客户端、路径守卫
-├── frontend/                 # React 19 + TypeScript + Vite 源码
-│   ├── src/shell/            # 图标栏、会话侧栏、顶栏、命令面板、快捷键
-│   ├── src/chat/             # 流式对话、工具卡片、推理链、HITL、提案卡片
-│   ├── src/{home,space,vault,docs,review,mail,settings,stage,panes}/
-│   ├── src/stores/           # zustand：会话、事件、UI、更新状态
-│   └── src/lib/              # API / WS / noVNC 适配层与类型
-├── web/                      # 构建产物（提交入库）——容器直接静态托管
-├── tests/                    # pytest 测试
-├── tools/build_demo.py       # 由 web/ 生成静态演示站
-└── data/                     # 运行时持久卷（gitignore）
-```
-
-`frontend/` 是唯一的 UI 源码，`web/` 是它的构建产物。运行镜像仍是纯 Python，不安装 Node，
-所以容器构建、离线运行和热更新都不受前端工具链影响；CI 会校验 `web/` 与源码一致。
-
-## 快速启动
-
-前置条件：Docker 与 Docker Compose v2。
+### 1. 启动本地服务
 
 ```bash
 git clone https://github.com/JamesZhaoY/jinghong.git
 cd jinghong
+
+if [ ! -f .env ]; then
+  (umask 077
+   token=$(openssl rand -hex 32) &&
+   printf 'WORKBENCH_BIND=127.0.0.1\nWORKBENCH_INTERNAL_TOKEN=%s\n' "$token" > .env)
+fi
+
 ./start.sh
+docker compose ps
 ```
 
-或直接使用 Compose：
+首次构建需要下载基础镜像和依赖。等待 `workbench`、`proxy-gateway` 和 `sandbox` 三个服务进入运行状态，然后打开 [本地控制台](http://127.0.0.1:10000/)。
+
+### 2. 初始化管理员
+
+全新安装时，在项目根目录执行一次以下命令。它通过容器内的本地接口创建 `admin` 账号，密码由终端隐藏输入，长度为 8 至 256 个字符（建议设置 12 位以上并混合大小写、数字与符号）。已有管理员的部署可直接登录。
 
 ```bash
-docker compose up -d --build
+docker compose exec workbench python -c '
+from getpass import getpass
+import httpx
+
+response = httpx.post("http://127.0.0.1:10000/api/auth/setup",
+                      json={"username": "admin", "password": getpass("Admin password: ")})
+response.raise_for_status()
+print("Administrator account created.")
+'
 ```
 
-打开 **<http://localhost:10000>**，首次访问会要求设置管理员密码（至少 8 位）。
+登录后，在 **系统设置 → 模型配置 → 新增供应商** 填写服务地址、API 密钥和模型名称，选择匹配的协议并测试连通性。工作台支持 OpenAI Chat、OpenAI Responses、Anthropic Messages 和 Gemini Native。浏览器任务所需的 **Camoufox**，以及用于分析前端 JS 包、HAR 抓包与构建本地还原环境的 **REA 还原环境**，均可在 **系统设置 → 版本与环境** 按需安装（隔离存放于 `data/` 持久卷，运行镜像本身无需预装浏览器或 Node.js）。
 
-停止：
+### 3. 运行第一个任务
 
-```bash
-./stop.sh          # 或 docker compose down
+在 **工作台 → 新建任务** 输入以下示例。你可以直接使用这条需求，观察从生成内容到批准入库的完整流程。
+
+> 为内部文档站设计一份发布前检查表，覆盖首页链接、站内搜索和移动端排版。每项写出操作步骤、预期结果和记录位置。整理成 Markdown，提交文档提案供我审核。
+
+打开 **待审核** 核对标题和正文。批准后，进入 **文档管理** 查看或下载 Markdown 文件。
+
+## 工作台指南
+
+**切换语言**：点击左侧导航栏底部、主题按钮旁的语言图标，即可在简体中文和 English 之间切换。手机端打开「更多」，登录页可直接点击右上角的语言按钮。浏览器会记住选择，切换时保留当前会话和草稿，消息与文档保持原文。
+
+| 视图 | 可以完成的工作 |
+| --- | --- |
+| 首页 | 查看进行中的任务、待审核数量、文档与凭据统计，以及服务健康状态。 |
+| 工作台 | 切换模型，通过 `@` 或「引用」附带文档与保险库凭据，实时查看思维链与行内工具流，按目录整理会话、分窗对比、查找消息与查看实时画面。 |
+| 工作空间 | 浏览任务目录，预览 Markdown、代码、JSON 和图片，复制路径或下载文件。 |
+| 保险库 | 按站点和类型管理凭据。查看密钥需再次确认，明文会在 8 秒后隐藏。 |
+| 文档管理 | 从模板创建 Markdown 文档，按站点检索、编辑和导出研究记录。 |
+| 待审核 | 核对 AI 提交的文档或凭据，编辑、批准或驳回提案。批准时校验内容哈希。 |
+| 邮箱管理 | 接入自有 Microsoft Graph 与 iCloud 测试邮箱，查看收件箱与垃圾邮件中的验证通知。 |
+| 系统设置 | 配置模型和代理，管理运行环境、版本更新、密码与登录会话。 |
+
+### 引用文档与零明文密钥授权
+
+在工作台输入框中，点击 **引用** 按钮或直接输入 `@` 即可检索并选中已归档的 **研究文档** 或 **保险库条目**：
+
+- **手动引用直接授权**：操作员在发送前选中的目标会附带为本轮预授权引用，AI 读取时不再重复弹窗确认。
+- **自主引用需人工审批**：若 AI 自行调用 `document_reference` 或 `vault_reference`，任务会自动暂停并弹出授权卡片，可选择 **拒绝**、**仅本次** 或 **本会话允许**（其中保险库凭据的「本会话允许」严格限定在单条条目，不会解锁整个保险库）。
+- **零明文句柄隔离与输出脱敏**：保险库密钥绝不以明文进入对话上下文、事件日志或磁盘文件。模型仅获得 `{{vault:<id>}}` 句柄，且仅限用于受控凭据提交接口 `browser_type` / `protocol_http_request`（严禁传给 `sandbox_run_python` 任意脚本），执行层会在发出前替换真实值并对返回结果与历史接口做全面脱敏；「仅本次」句柄在单次使用或本轮结束后立即失效。
+
+### 查看执行过程
+
+任务运行期间，对话流会按步骤实时流式展示模型的 **思考过程**（带耗时计时、思考完成后自动收拢）、简短的阶段说明以及可点击的行内工具条；任务结束后统一折叠为 **思考与执行过程** 卡片（超长任务自动折叠中间步骤，刷新后完整回放）。
+
+右侧检查器的 **执行** 页签与对话流均按当前中英文界面自适应展示工具作用（如「打开浏览器」、「协议请求」、「运行 Python」），点击对话里的行内工具可直接打开检查器并定位到该次调用，展开后可查看原始工具 ID 并分别复制参数和结果。**计划** 按多轮次记录每轮任务目标、工具调用次数与阶段检查点，**用量** 汇总本次任务的模型请求与 Token 消耗。
+
+在较窄的桌面窗口中，检查器默认收起，点击顶栏的 **执行记录面板** 即可打开。手机端从底部导航进入工作台，点 **更多** 访问其余页面。
+
+| 操作 | macOS | Windows / Linux |
+| --- | --- | --- |
+| 搜索命令和会话 | `⌘ K` | `Ctrl K` |
+| 查找当前会话中的文字 | `⌘ F` | `Ctrl F` |
+| 下一个 / 上一个匹配 | `Enter` / `Shift Enter` | `Enter` / `Shift Enter` |
+| 切换桌面会话侧栏 | `⌘ B` | `Ctrl B` |
+| 切换深浅主题 | `⌘ J` | `Ctrl J` |
+| 关闭查找条、命令面板或实时画面 | `Esc` | `Esc` |
+
+## 部署与维护
+
+```mermaid
+flowchart LR
+    UI["浏览器"] -->|HTTP / WebSocket| Web["workbench<br/>控制台与任务编排"]
+    Web --> Gateway["proxy-gateway<br/>内部请求与画面转发"]
+    Gateway --> Sandbox["sandbox<br/>浏览器与任务执行"]
+    Web --> Model["已配置的模型服务"]
+    Web --- State[("本地数据库与配置")]
+    Sandbox --- Files[("任务文件")]
 ```
 
-### 首次配置
+`workbench` 通过 FastAPI 提供页面和 API。`sandbox` 只连接 Docker 内部网络 `sandbox_net`（无默认公网直连），外发流量统一经由同时连接 `sandbox_net` 与 `egress_net` 的 `proxy-gateway` 转发。服务、网络与挂载目录的完整定义见 [compose.yaml](compose.yaml)。
 
-1. **系统设置 → 模型配置**：添加供应商（Base URL、API Key、模型名），可勾选一个
-   「视觉辅助」模型用于验证码识别。
-2. **系统设置 → 代理配置**：导入代理，批量测活后启用需要的槽位。
-3. **系统设置 → 版本与环境**：按需初始化 Camoufox 与 REA 运行时（首次下载约 1GB+，
-   之后缓存在 `data/`，重建镜像不需要重新下载）。
-4. **邮箱管理**：导入 Microsoft Graph 或 iCloud 账号，用于接收验证码。
+### 配置与数据
 
-环境变量见 `.env.example`：
+| 配置或路径 | 说明 |
+| --- | --- |
+| `.env` | 控制台监听地址、端口和服务间令牌。更多配置见 [.env.example](.env.example)。 |
+| `data/` | 数据库、密钥材料、运行时缓存（含 `camoufox_cache`、`rea_env`，重建镜像后可自动复用）与任务文件。迁移前停止服务，连同 `.env` 一起备份并限制备份访问权限。 |
+| `data/sandbox_root/` | 工作空间对应的宿主机目录，包含 `tmp`、`workspace` 和 `artifacts`。 |
+| `data/app_runtime/current` | 应用内更新启用后，指向当前加载的发布版本。 |
 
-```ini
-WORKBENCH_BIND=127.0.0.1     # 只想本机访问时设为回环
-WORKBENCH_PORT=10000
-JINGHONG_GITHUB_REPO=JamesZhaoY/jinghong
-# JINGHONG_GITHUB_TOKEN=      # 私有仓库在线检查 Release 时需要
-```
+快速开始将控制台绑定到 `127.0.0.1:10000`。直接使用 Compose 且省略 `WORKBENCH_BIND` 时，端口会绑定到 `0.0.0.0`。通过其他设备访问前，请先完成管理员初始化，并按需配置 [Caddy HTTPS 反向代理](docker/caddy/README.md)。
 
-### 登录与访问
+### 日常运维
 
-- 密码使用 `hashlib.scrypt` 加盐哈希，仅保存在 `data/secrets.json`（`0600`）。
-- 会话是服务端会话表，Cookie 为 `HttpOnly + SameSite=Lax`，HTTPS 下追加 `Secure`。
-- `/api/*`、`/ws/events`、`/novnc/*` 全部受保护；同一 IP 15 分钟内 10 次登录失败锁定 15 分钟。
-- 忘记密码：`docker exec jinghong-web python -m host.auth reset-password 新密码`
-- 局域网访问：默认监听 `0.0.0.0:10000`，手机直接打开 `http://<本机IP>:10000`。
+| 目的 | 操作 |
+| --- | --- |
+| 查看服务状态 | `docker compose ps` |
+| 排查启动问题 | `docker compose logs --tail=100 workbench proxy-gateway sandbox` |
+| 停止服务并保留本地数据 | `./stop.sh` |
+| 重新启动 | `./start.sh` |
+| 检查版本、应用更新或回滚 | **系统设置 → 版本与环境** |
 
-需要 TLS 时启用 Caddy profile（会处理 Let's Encrypt 或自签证书）：
+**更新前请先结束运行中或等待人工处理的任务。** 应用内更新会检查发布包与镜像依赖是否兼容，再依次重载沙盒、网关和控制台。若提示需要重建镜像，请先将本地仓库切到目标发布版本，再执行 `docker compose up -d --build`。
 
-```bash
-docker compose --profile https up -d
-```
+<details>
+<summary><strong>重建后仍显示旧界面，如何确认实际加载的版本？</strong></summary>
 
-详见 [docker/caddy/README.md](docker/caddy/README.md)。**不要把端口直接暴露到公网**；
-外网访问请走 Tailscale 或 Cloudflare Tunnel。
+在 **系统设置 → 版本与环境** 查看当前版本，然后运行 `docker compose logs --tail=100 workbench`，查找 `Starting host.app:app from`。路径为 `/app` 时，服务使用镜像内的代码。路径指向 `app_runtime` 时，服务使用已安装的热更新版本。确认运行目录后再刷新浏览器。
 
-## 使用方式
+</details>
 
-### 一次典型任务
+## 参与开发
 
-1. 在工作台新建会话，描述目标（例如「在这批站点完成注册并验证邮箱」）。
-2. Agent 先尝试协议层直连；需要渲染或交互时打开 Camoufox，右侧出现实时画面。
-3. 遇到验证码：优先 `captcha_driver` 在 iframe 内受控求解，其次 `vision_solve_captcha`
-   交给视觉模型读取，最后才 `browser_wait_for_human` 请求人工接管。
-4. 每个工具调用以紧凑胶囊出现在对话流，参数、结果、DAG 与用量在右侧执行记录里。
-5. 需要入库的凭据或文档，Agent 只能提交提案；你在「待审核」核对哈希后批准写入。
-
-### 沙盒文件约定
-
-- 临时脚本与中间产物放在 `/sandbox/tmp/<会话实例>/`，`sandbox_fs` 默认写入此处。
-- 最终成果用 `persist=true` 写入 `/sandbox/workspace`。
-- Python 运行器受 Landlock 限制，仅能写当前实例临时目录（要求内核 ABI ≥ 3）。
-- 「工作空间 → 清理工作空间」默认只清 `tmp`，存在运行中任务时禁止批量清理。
-
-### 分窗
-
-工作台同页最多 6 个会话分窗，共享一条 `/ws/events` 连接，按 `run_id` 独立订阅；
-刷新后恢复分窗，关闭分窗不会停止运行中的任务。也可以把会话「独立打开」到新浏览器窗口。
-
-## 热更新
-
-**系统设置 → 版本与环境 → 检查版本** 会读取 GitHub Releases：
-
-- 未改动 Docker / 依赖配置的版本：下载发布包 → 校验指纹与 Python 语法 → 原子切换
-  `data/app_runtime/current` → 按 `sandbox → gateway → web` 顺序平滑重载，可一键回滚。
-- 改动了 `compose.yaml`、`docker/*` 或 `docker/requirements-*.txt` 的版本：更新器会拦截，
-  需在宿主机执行 `git pull && docker compose up -d --build`。
-
-## 开发
-
-前端：
+CI 使用 Node.js 20 和 Python 3.12。以下命令均从仓库根目录开始执行。
 
 ```bash
 cd frontend
 npm ci
-npm run dev        # 本地开发
-npm run typecheck  # tsc --noEmit
-npm run build      # 产物输出到 ../web/
+npm run build
+cd ..
 ```
 
-后端与测试：
+`npm run build` 先运行 TypeScript 类型检查，再由 Vite 生成 `web/`。修改 [前端源码](frontend/src/) 后，请一并提交生成的 `web/`，CI 会重新构建并比对产物。运行镜像直接提供这些静态文件。
 
 ```bash
+python3 tools/build_demo.py --out /tmp/jinghong-demo
+python3 -m http.server 8000 --bind 127.0.0.1 --directory /tmp/jinghong-demo
+```
+
+打开 [本地演示](http://127.0.0.1:8000/)。[演示构建脚本](tools/build_demo.py)会清空指定的输出目录，使用相对资源路径重新构建前端，并注入模拟 API 和 WebSocket 事件。
+
+后端代码分别位于 [host/](host/)、[gateway/](gateway/) 和 [sandbox/](sandbox/)。在 Python 虚拟环境中运行与 [CI](.github/workflows/ci.yml) 一致的检查。
+
+```bash
+python -m pip install fastapi httpx pytest pytest-asyncio websockets ruff==0.8.4
 python -m pytest tests/ --ignore=tests/test_workbench_core.py -q
 ruff check host sandbox tests --select=F,E9
 ```
 
-静态演示站：
+欢迎提交 [Issue](https://github.com/JamesZhaoY/jinghong/issues) 或 Pull Request。报告问题时请提供应用版本、运行环境、复现步骤和预期结果，并在分享截图或日志前移除密钥、账号信息和会话数据。
 
-```bash
-python3 tools/build_demo.py --out /tmp/jinghong-demo
-```
+## 交流与反馈
 
-提交前请确认 `web/` 与 `frontend/` 同步（CI 会重新构建并比对差异）。
+欢迎加入 **惊鸿-交流群**（QQ 群号：`1109587710`）交流部署经验、使用反馈与功能建议，也可以通过 [GitHub Issues](https://github.com/JamesZhaoY/jinghong/issues) 提交缺陷报告或需求。
 
-## 常见问题
+<p>
+  <img src="assets/qq-group.jpg" width="220" alt="惊鸿-交流群 QQ 二维码（群号 1109587710）" />
+</p>
 
-**为什么显示「沙盒离线 / 网关离线」？**
-健康检查读取 `/api/system/status` 的分层 Docker 状态。先确认三个容器都在运行：
-`docker compose ps`；再打开「系统设置 → 版本与环境」查看 gateway 与 sandbox 的探测结果。
+## 免责声明与许可
 
-**热更新后界面没变？**
-强刷浏览器（`⌘⇧R`）。热更新切换的是 `data/app_runtime/current`，静态资源带 hash，
-旧页面仍会引用旧 chunk。
+> [!IMPORTANT]
+> 本项目（`jinghong`）**仅供个人学习、技术研究、自有系统测试及合规自动化工作流验证使用**。下载、部署或使用本项目即视为你已知悉并同意以下条款：
 
-**视觉辅助模型一直失败？**
-确认该供应商支持图像输入，且已在「模型配置」里勾选唯一一个「视觉辅助」；
-调用日志在运行日志中，能看到具体是超时、鉴权还是返回格式问题。
-
-## 更新记录
-
-完整版本变更见 [CHANGELOG.md](CHANGELOG.md)，也可以在应用内「版本与环境 → 更新记录」查看。
-
-## 贡献
-
-欢迎 Issue 与 PR。请保持：
-
-- 不破坏「纯 Python 运行镜像」约束（不要给运行镜像加 Node）。
-- 修改 `frontend/` 后提交重新构建的 `web/`。
-- 新增能力优先做成独立工具或模块，避免改动既有 API 契约。
-- 提交前跑通 typecheck、前端构建与 pytest。
-
-## 免责声明
-
-本项目（`jinghong`）**仅供个人学习、安全研究、自动化测试与逆向工程技术交流使用**：
-
-1. **合法合规**：遵守所在国家 / 地区法律法规、网络安全法及目标平台服务条款，
-   仅在获得明确授权的环境、自有系统或公开合规范围内使用。
-2. **禁止非法用途**：严禁用于未经授权的入侵、恶意爬取、批量滥用、撞库、
-   绕过安全机制、侵犯隐私或损害第三方权益的行为。
-3. **责任自负**：本项目按「现状」（AS IS）提供，作者与贡献者不对使用或误用导致的
-   任何直接或间接损失、账号风险、数据损坏或法律责任承担担保与赔偿责任。
-4. **第三方组件**：集成的 Camoufox、REA 等第三方开源组件遵循其各自协议与使用规范。
-
-下载、部署或使用本项目即视为已阅读并同意上述条款。
-
-## 开源协议
-
-[MIT License](LICENSE)
+1. **合法与授权使用**：请仅在你拥有所有权或已获得明确书面授权的网站、接口与系统中使用本项目，并严格遵守所在国家/地区的法律法规、网络安全与隐私保护规定以及目标平台的服务条款（ToS）。严禁用于未经授权的访问、恶意爬取、批量滥用、规避安全/风控机制或任何损害第三方合法权益的行为。
+2. **风险与责任自负**：本项目按“现状”（AS IS）提供，不附带任何明示或默示的适销性、特定用途适用性或不侵权担保。AI 生成内容与自动化执行可能产生误判或非预期副作用，涉及外部写入、凭据管理或生产环境操作请务必人工复核；使用者应自行妥善保管 `.env`、加密密钥及 `data/` 目录数据。因使用、误用或无法使用本项目造成的任何直接或间接损失、账号受限、数据损毁及法律责任，均由使用者自行承担，作者及贡献者概不负责。
+3. **开源许可与第三方组件**：本项目基于 [MIT 许可证](LICENSE) 开源。本项目不提供任何模型 API、代理节点或邮箱账号资源；集成或按需安装的第三方组件（如 Camoufox、REA 等）均适用其各自的许可证与使用规范。

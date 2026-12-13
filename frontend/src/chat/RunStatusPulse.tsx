@@ -1,16 +1,17 @@
+import { tr } from "@/i18n";
 import { cn } from "@/components/ui/cn";
 
 type Tone = "proto" | "browser" | "hitl" | "done" | "stop" | "fail" | "offline";
 
 const MAP: Record<string, { tone: Tone; label: string; live: boolean }> = {
-  idle: { tone: "offline", label: "待命", live: false },
-  running: { tone: "proto", label: "执行中", live: true },
-  browser: { tone: "browser", label: "浏览器接管", live: true },
-  waiting_for_human: { tone: "hitl", label: "等待人工", live: true },
-  completed: { tone: "done", label: "已完成", live: false },
-  stopped: { tone: "stop", label: "已停止", live: false },
-  error: { tone: "fail", label: "执行失败", live: false },
-  breaker: { tone: "fail", label: "熔断", live: false },
+  idle: { tone: "offline", get label() { return tr("待命"); }, live: false },
+  running: { tone: "proto", get label() { return tr("执行中"); }, live: true },
+  browser: { tone: "browser", get label() { return tr("浏览器接管"); }, live: true },
+  waiting_for_human: { tone: "hitl", get label() { return tr("等待人工"); }, live: true },
+  completed: { tone: "done", get label() { return tr("已完成"); }, live: false },
+  stopped: { tone: "stop", get label() { return tr("已停止"); }, live: false },
+  error: { tone: "fail", get label() { return tr("执行中断"); }, live: false },
+  breaker: { tone: "fail", get label() { return tr("熔断"); }, live: false },
 };
 
 const TONE_CLS: Record<Tone, string> = {
@@ -71,7 +72,7 @@ export function RunStatusPulse({
     );
   }
   return (
-    <button type="button" className={cls} onClick={onClick} title={`当前状态：${meta.label}`}>
+    <button type="button" className={cls} onClick={onClick} title={tr("当前状态：{0}", meta.label)}>
       {body}
     </button>
   );

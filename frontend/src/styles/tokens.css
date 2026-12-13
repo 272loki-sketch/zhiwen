@@ -49,9 +49,15 @@ body {
   -webkit-font-smoothing: antialiased; overflow: hidden;
 }
 ::selection { background: rgba(126,139,240,.28); }
-button { font: inherit; color: inherit; background: none; border: none; cursor: pointer; }
-input, textarea, select { font: inherit; color: inherit; }
+::highlight(conversation) { background-color: rgba(227,165,74,.28); }
+::highlight(current-match) { background-color: var(--amber); color: var(--bg); }
+[data-message][data-match] { outline: 1px solid var(--amber); }
+@layer base {
+  button { font: inherit; color: inherit; background: none; border: none; cursor: pointer; }
+  input, textarea, select { font: inherit; color: inherit; }
+}
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+textarea[data-composer]:focus-visible { outline: none; }
 
 @keyframes ring { 0% { transform: scale(.7); opacity: .75 } 70%,100% { transform: scale(1.9); opacity: 0 } }
 @keyframes breath { 0%,100% { opacity: 1 } 50% { opacity: .42 } }

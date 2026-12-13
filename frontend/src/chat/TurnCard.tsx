@@ -1,84 +1,122 @@
-import { useEffect, useState } from "react";
-import { Sparkles } from "lucide-react";
+import { tr } from "@/i18n";
+import { fmtTime } from "@/lib/format";
 import { Markdown } from "./markdown";
-import { ReasoningChain } from "./ReasoningChain";
-import { ToolCapsules } from "./ToolCapsule";
 import { HitlCard } from "./HitlCard";
+import { ReferenceCard } from "./ReferenceCard";
 import { ProposalCard } from "./ProposalCard";
-import { useDraft } from "./draft";
-import { getJournal, subscribeJournal, type RawToolEvent } from "./toolJournal";
+import { ReasoningChain } from "./ReasoningChain";
+import { ProcessTimeline, partitionTurnSteps } from "./ProcessTimeline";
+import { useEvents } from "@/stores/events";
 import type { TurnView } from "./eventsView";
-
-function useToolsFor(runId: string, ts: number, streaming: boolean): RawToolEvent[] {
-  const [list, setList] = useState<RawToolEvent[]>(() => getJournal(runId));
-  useEffect(() => {
-    setList(getJournal(runId));
-    return subscribeJournal((rid) => {
-      if (rid === runId) setList(getJournal(runId).slice());
-    });
-  }, [runId, ts, streaming]);
-  return list;
-}
 
 export function TurnCard({
   turn,
   runId,
-  onFocusTool,
+  activity,
+  waiting = false,
 }: {
   turn: TurnView;
   runId: string;
-  onFocusTool: (callId: string) => void;
+  activity?: "thinking" | "tools";
+  waiting?: boolean;
 }) {
-  const tools = useToolsFor(runId, turn.ts, Boolean(turn.streaming));
-  const fillDraft = useDraft((s) => s.fill);
+  const resuming = useEvents((state) => state.byRun[runId]?.resuming);
 
   if (turn.role === "user") {
     return (
       <div className="flex gap-2.5">
         <div className="grid h-[26px] w-[26px] flex-none place-items-center rounded-[7px] border border-line-strong bg-panel2 text-[10px] text-tx2">
-          你
+          {tr("你")}
         </div>
         <div className="min-w-0 flex-1">
           <div className="mb-1.5 flex items-center gap-2 text-[11.5px] font-semibold">
-            你<span className="text-[10px] font-normal text-tx3">{new Date(turn.ts * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</span>
+            {tr("你")}{turn.ts > 0 && <span className="text-[10px] font-normal text-tx3">{fmtTime(turn.ts)}</span>}
           </div>
-          <div className="rounded-[10px] border border-line bg-panel2 px-3 py-2.5 text-[13px] leading-relaxed">{turn.text}</div>
+          <div data-message className="rounded-[10px] border border-line bg-panel2 px-3 py-2.5 text-[13px] leading-relaxed whitespace-pre-wrap [overflow-wrap:anywhere]">{turn.text}</div>
         </div>
       </div>
     );
   }
 
+  const isLive = Boolean(activity) || waiting;
+  const steps = turn.steps ?? [];
+  const hasSteps = steps.length > 0;
+  const { processSteps, finalText } = hasSteps
+    ? partitionTurnSteps(steps, isLive)
+    : { processSteps: [], finalText: turn.text };
+  const lastStep = steps[steps.length - 1];
+  const isStreamingReasoning = Boolean(activity && lastStep?.reasoningStreaming);
+  const statusBadge = activity
+    ? isStreamingReasoning
+      ? tr("思考中")
+      : activity === "tools"
+        ? tr("执行中")
+        : tr("生成中")
+    : waiting
+      ? tr("等待人工")
+      : "";
+
   return (
     <div className="flex gap-2.5">
-      <div className="grid h-[26px] w-[26px] flex-none place-items-center rounded-[7px] border border-accent/28 bg-[linear-gradient(160deg,rgba(126,139,240,.2),rgba(126,139,240,.05))] text-accent">
-        <Sparkles size={12} strokeWidth={1.8} />
-      </div>
+      <img
+        src={`${import.meta.env.BASE_URL}logo.svg`}
+        alt={tr("翩若惊鸿")}
+        width={26}
+        height={26}
+        className="h-[26px] w-[26px] flex-none rounded-[7px]"
+      />
       <div className="min-w-0 flex-1">
         <div className="mb-1.5 flex flex-wrap items-center gap-2">
-          <span className="text-[11.5px] font-semibold">Agent</span>
-          <span className="text-[10px] text-tx3">
-            {new Date(turn.ts * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
-          </span>
-          {turn.streaming && (
-            <span className="flex items-center gap-1 text-[10px] text-accent">
-              <span className="h-1 w-1 animate-[breath_2.6s_ease-in-out_infinite] rounded-full bg-accent" />
-              生成中
+          <span className="text-[11.5px] font-semibold">jinghong</span>
+          {turn.ts > 0 && <span className="text-[10px] text-tx3">
+            {fmtTime(turn.ts)}
+          </span>}
+          {statusBadge && (
+            <span className={waiting && !activity ? "flex items-center gap-1 text-[10px] text-amber" : "flex items-center gap-1 text-[10px] text-accent"}>
+              <span className={waiting && !activity ? "h-1 w-1 rounded-full bg-amber" : "h-1 w-1 animate-[breath_2.6s_ease-in-out_infinite] rounded-full bg-accent"} />
+              {statusBadge}
             </span>
           )}
         </div>
-        <ReasoningChain text={turn.reasoning} streaming={Boolean(turn.streaming) && !turn.text} />
-        {turn.text ? <Markdown text={turn.text} /> : null}
-        <ToolCapsules list={tools} onFocus={onFocusTool} />
+
+        {hasSteps ? (
+          <ProcessTimeline
+            runId={runId}
+            processSteps={processSteps}
+            isActive={isLive}
+            activity={activity}
+            hasFinalText={Boolean(finalText.trim())}
+          />
+        ) : (
+          <>
+            {turn.reasoning ? <ReasoningChain text={turn.reasoning} streaming={Boolean(activity)} /> : null}
+            {activity && !turn.text.trim() && !turn.reasoning.trim() && (
+              <ProcessTimeline
+                runId={runId}
+                processSteps={[]}
+                isActive
+                activity={activity}
+                hasFinalText={false}
+              />
+            )}
+          </>
+        )}
+
+        {finalText.trim() ? (
+          <div data-message className={hasSteps && processSteps.length > 0 ? "mt-2" : ""}>
+            <Markdown text={finalText} />
+          </div>
+        ) : null}
+
         {turn.hitl && (
           <HitlCard
             reason={turn.hitl.reason}
-            disabled={false}
-            onSubmit={(note) => {
-              fillDraft(note);
-            }}
+            disabled={resuming}
+            onResume={(note) => void useEvents.getState().resume(runId, note)}
           />
         )}
-        {turn.proposal && <ProposalCard proposal={turn.proposal} />}
+        {turn.reference && <ReferenceCard runId={runId} reference={turn.reference} disabled={resuming} />}
+        {turn.proposals?.map((proposal) => <ProposalCard key={proposal.proposalId} proposal={proposal} />)}
       </div>
     </div>
   );

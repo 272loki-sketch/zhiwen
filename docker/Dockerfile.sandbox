@@ -83,6 +83,7 @@ ENV HOME=/home/sandbox
 COPY --chown=sandbox:sandbox VERSION /app/VERSION
 COPY --chown=sandbox:sandbox docker/run-service.sh /app/run-service.sh
 COPY --chown=sandbox:sandbox sandbox /app/sandbox
+COPY --chown=sandbox:sandbox sandbox/desktop.py /app/sandbox/desktop.py
 COPY --chown=sandbox:sandbox docker/entrypoint-sandbox.sh /app/entrypoint.sh
 RUN chmod +x /app/entrypoint.sh /app/run-service.sh
 

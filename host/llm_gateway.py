@@ -19,7 +19,7 @@ import time
 import urllib.parse
 import uuid
 from dataclasses import dataclass, field
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, NotRequired, TypedDict
 
 import httpx
 
@@ -42,8 +42,36 @@ MAX_DELAY = 8.0
 # ceiling mid-sentence, and the half-written reply poisons the next turn. All four protocol
 # paths share this floor so behaviour does not silently differ by protocol.
 DEFAULT_MAX_TOKENS = 8192
-MIN_MAX_TOKENS = 1024
+MIN_MAX_TOKENS = 1
 MAX_MAX_TOKENS = 65536
+
+
+class ModelCatalogItem(TypedDict):
+    id: str
+    label: str
+    max_output_tokens: NotRequired[int]
+
+
+def _model_output_limit(item: dict[str, Any]) -> int | None:
+    top_provider = item.get("top_provider")
+    upstream_limit = top_provider.get("max_completion_tokens") if isinstance(top_provider, dict) else None
+    for value in (
+        item.get("outputTokenLimit"),
+        item.get("output_token_limit"),
+        item.get("max_output_tokens"),
+        item.get("maxOutputTokens"),
+        item.get("max_completion_tokens"),
+        upstream_limit,
+        item.get("max_tokens"),
+    ):
+        if isinstance(value, str):
+            try:
+                value = int(value)
+            except ValueError:
+                continue
+        if type(value) is int and value > 0:
+            return min(MAX_MAX_TOKENS, value)
+    return None
 
 
 def resolve_max_tokens(provider: dict[str, Any], *, fallback: int = DEFAULT_MAX_TOKENS) -> int:
@@ -315,7 +343,7 @@ class UnifiedLLMGateway:
             kw["proxy"] = proxy_url
         return kw
 
-    async def fetch_models(self, provider: dict[str, Any], timeout: float = 25.0) -> list[dict[str, str]]:
+    async def fetch_models(self, provider: dict[str, Any], timeout: float = 25.0) -> list[ModelCatalogItem]:
         """Query the target provider endpoint for its available model catalog."""
         protocol = str(provider.get("protocol") or "openai_chat").strip().lower()
         base = _strip_endpoint_suffix(str(provider.get("base_url") or ""))
@@ -367,7 +395,7 @@ class UnifiedLLMGateway:
         base: str,
         api_key: str,
         extra_headers: dict[str, str],
-    ) -> list[dict[str, str]]:
+    ) -> list[ModelCatalogItem]:
         if "/v1beta" in base or "/v1" in base:
             url = f"{base}/models"
         else:
@@ -383,7 +411,7 @@ class UnifiedLLMGateway:
         if resp.status_code >= 400:
             raise RuntimeError(f"Gemini 模型列表请求失败 (HTTP {resp.status_code}): {resp.text[:300]}")
         payload = resp.json()
-        out: list[dict[str, str]] = []
+        out: list[ModelCatalogItem] = []
         seen: set[str] = set()
         for item in payload.get("models") or payload.get("data") or []:
             if not isinstance(item, dict):
@@ -396,20 +424,24 @@ class UnifiedLLMGateway:
             if clean_id and clean_id not in seen:
                 seen.add(clean_id)
                 label = str(item.get("displayName") or clean_id)
-                out.append({"id": clean_id, "label": f"{clean_id} ({label})" if label != clean_id else clean_id})
+                model: ModelCatalogItem = {"id": clean_id, "label": f"{clean_id} ({label})" if label != clean_id else clean_id}
+                limit = _model_output_limit(item)
+                if limit is not None:
+                    model["max_output_tokens"] = limit
+                out.append(model)
         if not out:
             raise RuntimeError("Gemini 接口未返回可用对话模型")
         return out
 
     @staticmethod
-    def _extract_model_items(payload: Any) -> list[dict[str, str]]:
+    def _extract_model_items(payload: Any) -> list[ModelCatalogItem]:
         raw_list: list[Any] = []
         if isinstance(payload, dict):
             raw_list = payload.get("data") or payload.get("models") or []
         elif isinstance(payload, list):
             raw_list = payload
 
-        out: list[dict[str, str]] = []
+        out: list[ModelCatalogItem] = []
         seen: set[str] = set()
         for item in raw_list:
             if isinstance(item, str):
@@ -423,7 +455,12 @@ class UnifiedLLMGateway:
                 continue
             if mid and mid not in seen:
                 seen.add(mid)
-                out.append({"id": mid, "label": label})
+                model: ModelCatalogItem = {"id": mid, "label": label}
+                if isinstance(item, dict):
+                    limit = _model_output_limit(item)
+                    if limit is not None:
+                        model["max_output_tokens"] = limit
+                out.append(model)
         return out
 
     async def complete(
@@ -1054,6 +1091,8 @@ class UnifiedLLMGateway:
             final_parsed = self._parse_openai_responses_json(completed_resp, provider["model"])
             if content_parts and not final_parsed.content:
                 final_parsed.content = "".join(content_parts)
+            if reasoning_parts and not final_parsed.reasoning:
+                final_parsed.reasoning = "".join(reasoning_parts)
             return final_parsed
 
         tcs = [

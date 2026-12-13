@@ -101,10 +101,6 @@ export function createPrimeAlias(accountId: string, label: string) {
   });
 }
 
-export function leaseAddress(payload: { target_scope: string; strategy: string; specific_email: string; provider: string }) {
-  return post<{ email?: string; address?: string; leased?: string }>("/api/mail/lease", payload);
-}
-
 export async function fetchMessages(email: string, top = 10): Promise<MailMessage[]> {
   const data = await post<unknown>("/api/mail/messages", {
     email,

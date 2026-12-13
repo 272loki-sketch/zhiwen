@@ -1,7 +1,8 @@
-import { useEffect, useMemo, useState } from "react";
-import { Monitor, Power, X } from "lucide-react";
+import { tr } from "@/i18n";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { ChevronsDown, ChevronsUp, Expand, Maximize, Minimize, Monitor, Power, Ratio, X } from "lucide-react";
 import { get, post } from "@/lib/api";
-import { viewerUrl } from "@/lib/novnc";
+import { LiveDesktop } from "./LiveDesktop";
 import { useUi } from "@/stores/ui";
 import { toast } from "@/stores/toast";
 import { cn } from "@/components/ui/cn";
@@ -30,7 +31,7 @@ function collectSessions(st: StatusResp | null): Record<string, BrowserInfo> {
   return {};
 }
 
-export function StageDrawer() {
+export function StageDrawer({ mobile }: { mobile: boolean }) {
   const open = useUi((s) => s.stageOpen);
   const setOpen = useUi((s) => s.setStageOpen);
   const runId = useUi((s) => s.activeRunId);
@@ -39,7 +40,11 @@ export function StageDrawer() {
   const [status, setStatus] = useState<StatusResp | null>(null);
   const [selected, setSelected] = useState("");
   const [starting, setStarting] = useState(false);
-  const [sid, setSid] = useState("");
+  const stageRef = useRef<HTMLDivElement>(null);
+  const [fill, setFill] = useState(true);
+  const [fullscreen, setFullscreen] = useState(false);
+  const [controlsOpen, setControlsOpen] = useState(true);
+  const [usingControls, setUsingControls] = useState(false);
 
   const base = runId || "default";
 
@@ -81,13 +86,25 @@ export function StageDrawer() {
   const ready = Boolean(status?.docker?.online && status?.docker?.sandbox_reachable && activeKey);
 
   useEffect(() => {
-    if (!open) {
-      setSid("");
-      return;
+    const onChange = () => setFullscreen(document.fullscreenElement === stageRef.current);
+    document.addEventListener("fullscreenchange", onChange);
+    return () => document.removeEventListener("fullscreenchange", onChange);
+  }, []);
+
+  useEffect(() => {
+    if (!ready || !controlsOpen || usingControls) return;
+    const timer = window.setTimeout(() => setControlsOpen(false), 2600);
+    return () => window.clearTimeout(timer);
+  }, [ready, controlsOpen, usingControls, activeKey, fullscreen, fill]);
+
+  const toggleFullscreen = async () => {
+    try {
+      if (fullscreen) await document.exitFullscreen();
+      else await stageRef.current?.requestFullscreen();
+    } catch {
+      toast(tr("无法进入全屏"), true);
     }
-    if (ready && activeKey && activeKey !== sid) setSid(activeKey);
-    if (!ready && sid) setSid("");
-  }, [open, ready, activeKey, sid]);
+  };
 
   if (!open) return null;
 
@@ -96,7 +113,7 @@ export function StageDrawer() {
     try {
       if (!status?.docker?.online) {
         const up = await post<{ exit_code?: number; stderr?: string }>("/api/system/docker/up");
-        if (up?.exit_code && up.exit_code !== 0) throw new Error(up.stderr || "沙盒容器启动失败");
+        if (up?.exit_code && up.exit_code !== 0) throw new Error(up.stderr || tr("沙盒容器启动失败"));
       }
       const target = base;
       const r = await post<BrowserInfo>("/api/browser/start", {
@@ -105,74 +122,127 @@ export function StageDrawer() {
         use_proxy: true,
         block_heavy_media: false,
       });
-      toast(`实时浏览器已开机${r?.display ? `（${r.display}）` : ""}`);
+      toast(tr("实时浏览器已开机{0}", r?.display ? `（${r.display}）` : ""));
       const next = await get<StatusResp>("/api/system/status");
       setStatus(next);
       setSelected(target);
     } catch (err: any) {
-      toast(err?.message ?? "启动浏览器失败", true);
+      toast(err?.message ?? tr("启动浏览器失败"), true);
     } finally {
       setStarting(false);
     }
   };
 
+  const scaleLabel = fill ? tr("保持比例") : tr("铺满分区");
+  const screenLabel = fullscreen ? tr("退出全屏") : tr("进入全屏");
+  const controlsLabel = controlsOpen ? tr("收起画面工具栏") : tr("展开画面工具栏");
+  const buttonClass = "grid size-8 shrink-0 place-items-center rounded-md text-tx2 hover:bg-accent/10 hover:text-tx";
+  const online = status?.docker?.sandbox_reachable;
+
   return (
     <div
+      ref={stageRef}
       role="dialog"
-      aria-modal="false"
-      aria-label="Camoufox 实时画面"
-      className="fixed inset-y-0 right-0 z-40 flex flex-col border-l border-line-strong bg-panel shadow-[-24px_0_60px_-30px_rgba(0,0,0,.8)]"
-      style={{ width: "min(760px,72vw)" }}
+      aria-modal={mobile || fullscreen}
+      aria-label={tr("Camoufox 实时画面")}
+      className={cn(
+        "isolate min-h-0 min-w-0 overflow-hidden bg-[#0a0b10]",
+        mobile ? "fixed inset-0 z-50" : "relative h-full",
+        !mobile && !fullscreen && "border-l border-line-strong"
+      )}
     >
-      <div className="flex h-12 flex-none items-center gap-2 border-b border-line px-3">
-        <Monitor size={14} strokeWidth={1.7} />
-        <b className="text-[11.5px]">实时画面</b>
-        <div className="ml-1 flex gap-0.5 overflow-auto">
-          {runningList.map((r) => (
-            <button
-              key={r.key}
-              type="button"
-              onClick={() => setSelected(r.key)}
-              title={String(r.info.current_url ?? "空闲")}
-              aria-pressed={r.key === activeKey}
-              className={cn(
-                "h-6 whitespace-nowrap rounded-md px-2 font-mono text-[10px]",
-                r.key === activeKey ? "bg-accent/13 text-tx" : "text-tx3 hover:text-tx2"
-              )}
-            >
-              {r.label}
-            </button>
-          ))}
-        </div>
-        <span className="ml-auto rounded-md border border-line px-1.5 py-0.5 font-mono text-[10px] text-tx3">
-          {sid ? `session ${sid.slice(-8)}` : "未连接"}
-        </span>
-        <button
-          type="button"
-          aria-label="关闭实时画面"
-          title="关闭（Esc）"
-          onClick={() => setOpen(false)}
-          className="grid h-[26px] w-[26px] place-items-center rounded-md text-tx3 hover:bg-accent/10 hover:text-tx"
+      <div
+        className="absolute inset-x-0 top-[env(safe-area-inset-top)] z-10 mx-auto flex w-fit max-w-full flex-col items-center px-1"
+        onPointerEnter={(event) => { if (event.pointerType === "mouse") setUsingControls(true); }}
+        onPointerLeave={() => setUsingControls(false)}
+        onFocus={(event) => { if (event.target.matches(":focus-visible")) setUsingControls(true); }}
+        onBlur={(event) => { if (!event.currentTarget.contains(event.relatedTarget)) setUsingControls(false); }}
+      >
+        <div
+          className={cn(
+            "flex w-fit max-w-full items-center gap-1 rounded-b-xl border border-t-0 border-line-strong bg-panel/95 px-1.5 py-1 shadow-lg backdrop-blur-md",
+            ready && !controlsOpen && "hidden"
+          )}
         >
-          <X size={14} strokeWidth={1.8} />
-        </button>
+          <span
+            className="flex shrink-0 items-center gap-1.5 px-1 text-tx2"
+            title={`${online ? tr("沙盒在线") : tr("沙盒未就绪")} · ${runId || tr("无活动会话")} · browser_id: ${activeKey || "default"}`}
+          >
+            <Monitor size={15} strokeWidth={1.7} className={online ? "text-teal" : "text-tx3"} />
+            <b className="text-[11.5px] whitespace-nowrap max-[480px]:hidden">{tr("实时画面")}</b>
+          </span>
+          <div className="flex min-w-0 gap-0.5 overflow-x-auto">
+            {runningList.map((session) => (
+              <button
+                key={session.key}
+                type="button"
+                onClick={() => setSelected(session.key)}
+                title={String(session.info.current_url ?? tr("空闲"))}
+                aria-pressed={session.key === activeKey}
+                className={cn(
+                  "h-7 max-w-40 shrink-0 truncate rounded-md px-2 font-mono text-[10px]",
+                  session.key === activeKey ? "bg-accent/13 text-tx" : "text-tx3 hover:text-tx2"
+                )}
+              >
+                {session.label}
+              </button>
+            ))}
+          </div>
+          {ready && (
+            <button
+              type="button"
+              className={buttonClass}
+              aria-label={scaleLabel}
+              title={scaleLabel}
+              onClick={() => setFill((value) => !value)}
+            >
+              {fill ? <Ratio size={15} strokeWidth={1.7} /> : <Expand size={15} strokeWidth={1.7} />}
+            </button>
+          )}
+          {document.fullscreenEnabled && (
+            <button
+              type="button"
+              className={buttonClass}
+              aria-label={screenLabel}
+              title={screenLabel}
+              onClick={toggleFullscreen}
+            >
+              {fullscreen ? <Minimize size={15} strokeWidth={1.7} /> : <Maximize size={15} strokeWidth={1.7} />}
+            </button>
+          )}
+          <button
+            type="button"
+            aria-label={tr("关闭实时画面")}
+            title={tr("关闭（Esc）")}
+            onClick={() => setOpen(false)}
+            className={buttonClass}
+          >
+            <X size={14} strokeWidth={1.8} />
+          </button>
+        </div>
+        {ready && (
+          <button
+            type="button"
+            aria-label={controlsLabel}
+            title={controlsLabel}
+            aria-expanded={controlsOpen}
+            className="grid h-5 w-12 place-items-center rounded-b-lg border border-t-0 border-line-strong bg-panel/90 text-tx2 shadow-sm hover:text-tx pointer-coarse:h-7"
+            onClick={() => setControlsOpen((value) => !value)}
+          >
+            {controlsOpen ? <ChevronsUp size={14} /> : <ChevronsDown size={14} />}
+          </button>
+        )}
       </div>
 
-      <div className="relative min-h-0 flex-1 bg-[#0a0b10]">
-        {ready && sid ? (
-          <iframe
-            key={sid}
-            title="Camoufox 实时画面"
-            src={viewerUrl(sid)}
-            className="h-full w-full border-0"
-            allow="clipboard-read; clipboard-write"
-          />
+      <div className="absolute inset-0 overflow-clip">
+        {ready ? (
+          <LiveDesktop key={activeKey} sessionId={activeKey} fill={fill} />
         ) : (
-          <div className="absolute inset-0 grid place-items-center bg-[repeating-linear-gradient(45deg,#0c0d13_0_10px,#0e1017_10px_20px)]">
-            <div className="flex w-[300px] flex-col items-center gap-2 rounded-xl border border-line-strong bg-elev p-4 text-center">
-              <b className="text-[13px]">会话尚未启动</b>
+          <div className="absolute inset-0 flex overflow-auto bg-[repeating-linear-gradient(45deg,#0c0d13_0_10px,#0e1017_10px_20px)] px-3 py-12">
+            <div className="m-auto flex w-full max-w-[300px] flex-col items-center gap-2 rounded-xl border border-line-strong bg-elev p-4 text-center">
+              <b className="text-[13px]">{tr("会话尚未启动")}</b>
               <p className="text-[10.5px] leading-relaxed text-tx3">
-                点击启动后在此接管浏览器。画面支持鼠标与键盘，验证码可直接在画布上操作。
+                {tr("点击启动后在此接管浏览器。画面支持鼠标与键盘，验证码可直接在画布上操作。")}
               </p>
               <button
                 type="button"
@@ -181,18 +251,11 @@ export function StageDrawer() {
                 className="mt-1 inline-flex h-7 items-center gap-1.5 rounded-[7px] bg-amber px-3 text-[11.5px] font-semibold text-[#1c1305] disabled:opacity-60"
               >
                 <Power size={13} strokeWidth={1.8} />
-                {starting ? "正在启动…" : "启动浏览器"}
+                {starting ? tr("正在启动…") : tr("启动浏览器")}
               </button>
             </div>
           </div>
         )}
-      </div>
-
-      <div className="flex h-9 flex-none items-center gap-2 border-t border-line px-3 text-[10px] text-tx3">
-        <span>browser_id · {activeKey || "default"}</span>
-        <span>·</span>
-        <span>{status?.docker?.sandbox_reachable ? "沙盒在线" : "沙盒未就绪"}</span>
-        <span className="ml-auto font-mono">{runId || "无活动会话"}</span>
       </div>
     </div>
   );

@@ -18,6 +18,7 @@ from pydantic import BaseModel, Field
 from .camoufox_driver import CamoufoxSessionPool, get_camoufox_runtime_info, normalize_session_id, session_matches_scope
 from . import captcha_frame_driver
 from .code_runner import abort_active_python_procs, run_python_script
+from .desktop import configure_browser_desktop
 from .log_utils import log_exception
 from .path_guard import (
     SANDBOX_ROOT,
@@ -57,6 +58,7 @@ def verify_token(x_workbench_token: str = Header(default="")) -> None:
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    configure_browser_desktop()
     for sub in ("workspace", "tmp", "artifacts"):
         (SANDBOX_ROOT / sub).mkdir(parents=True, exist_ok=True)
     yield

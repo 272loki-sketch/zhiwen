@@ -1,24 +1,159 @@
-import { ChevronRight, Compass } from "lucide-react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { ChevronRight, Sparkles } from "lucide-react";
+import { tr } from "@/i18n";
+import { cn } from "@/components/ui/cn";
+import { fmtMs } from "./toolMeta";
 
-export function ReasoningChain({ text, streaming }: { text: string; streaming: boolean }) {
-  if (!text.trim()) return null;
-  const paragraphs = text.split(/\n{2,}/).filter(Boolean);
+const LONG_TEXT_LIMIT = 900;
+const LONG_TEXT_PREVIEW = 640;
+
+function firstLineSnippet(text: string): string {
+  const line = text
+    .split(/\r?\n/)
+    .map((part) => part.trim())
+    .find(Boolean) ?? "";
+  return line.length > 96 ? `${line.slice(0, 96)}…` : line;
+}
+
+export function ReasoningChain({
+  text,
+  streaming = false,
+  startedAt,
+  durationMs,
+  defaultOpen = false,
+  compact = false,
+}: {
+  text: string;
+  streaming?: boolean;
+  startedAt?: number;
+  durationMs?: number;
+  defaultOpen?: boolean;
+  compact?: boolean;
+}) {
+  const [userToggled, setUserToggled] = useState(false);
+  const [manualOpen, setManualOpen] = useState(defaultOpen);
+  const [showFull, setShowFull] = useState(false);
+  const [nowSec, setNowSec] = useState(() => Date.now() / 1000);
+  const bodyRef = useRef<HTMLDivElement>(null);
+
+  const open = userToggled ? manualOpen : streaming || defaultOpen;
+
+  useEffect(() => {
+    if (!streaming || !startedAt) return;
+    setNowSec(Date.now() / 1000);
+    const id = window.setInterval(() => setNowSec(Date.now() / 1000), 200);
+    return () => window.clearInterval(id);
+  }, [streaming, startedAt]);
+
+  useLayoutEffect(() => {
+    if (!streaming || !open) return;
+    const el = bodyRef.current;
+    if (!el) return;
+    const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 48;
+    if (nearBottom) el.scrollTop = el.scrollHeight;
+  }, [text, streaming, open]);
+
+  const trimmed = text.trim();
+  if (!trimmed && !streaming) return null;
+
+  const liveElapsedMs = streaming && startedAt ? Math.max(0, (nowSec - startedAt) * 1000) : 0;
+  const shownMs = streaming ? liveElapsedMs : durationMs ?? 0;
+  const paragraphs = trimmed ? trimmed.split(/\n{2,}/).filter(Boolean) : [];
+  const snippet = compact && !open && trimmed ? firstLineSnippet(trimmed) : "";
+  const isLong = !streaming && trimmed.length > LONG_TEXT_LIMIT && !showFull;
+  const displayText = isLong ? `${trimmed.slice(0, LONG_TEXT_PREVIEW).trimEnd()}…` : trimmed;
+
+  const label = streaming
+    ? shownMs >= 300
+      ? tr("思考中… {0}", fmtMs(shownMs))
+      : tr("思考中…")
+    : shownMs > 0
+      ? tr("已思考 {0}", fmtMs(shownMs))
+      : compact
+        ? tr("思考过程")
+        : paragraphs.length > 1
+          ? tr("思考过程 · {0} 段", paragraphs.length)
+          : tr("思考过程");
+
+  const toggle = () => {
+    setUserToggled(true);
+    setManualOpen(!open);
+  };
+
   return (
-    <details className="my-2.5 rounded-lg border border-line bg-accent/3">
-      <summary className="flex cursor-pointer list-none items-center gap-1.5 px-2.5 py-1.5 text-[11px] text-tx2 [&::-webkit-details-marker]:hidden">
-        <Compass size={12} strokeWidth={1.7} />
-        <span className={streaming ? "animate-[breath_2.6s_ease-in-out_infinite]" : ""}>
-          {streaming ? "推理中…" : `推理链 · ${paragraphs.length} 段`}
+    <div className={cn(compact ? "my-1" : "my-2")}>
+      <button
+        type="button"
+        aria-expanded={open}
+        onClick={toggle}
+        className={cn(
+          "group flex w-full max-w-full items-center gap-1.5 rounded-md text-left transition-colors",
+          compact
+            ? "px-1 py-0.5 text-[11px] text-tx2 hover:bg-accent/5 hover:text-tx"
+            : "px-1.5 py-1 text-[11.5px] text-tx2 hover:bg-accent/6 hover:text-tx"
+        )}
+      >
+        <Sparkles
+          size={compact ? 11 : 12}
+          strokeWidth={1.8}
+          aria-hidden="true"
+          className={cn(
+            "shrink-0",
+            streaming
+              ? "animate-[breath_2.2s_ease-in-out_infinite] text-accent"
+              : "text-accent/75 group-hover:text-accent"
+          )}
+        />
+        <span
+          className={cn(
+            "shrink-0 font-medium",
+            streaming && "animate-[breath_2.2s_ease-in-out_infinite] text-accent"
+          )}
+        >
+          {label}
         </span>
-        <ChevronRight size={12} strokeWidth={1.8} className="ml-auto text-tx3 transition-transform duration-150 [details[open]_&]:rotate-90" />
-      </summary>
-      <div className="ml-2.5 mb-2.5 border-l-2 border-accent/30 pl-3 text-[11.5px] leading-[1.7] text-tx2">
-        {paragraphs.map((p, i) => (
-          <p key={i} className={i ? "mt-2" : ""}>
-            {p}
-          </p>
-        ))}
-      </div>
-    </details>
+        {snippet && (
+          <span className="min-w-0 flex-1 truncate text-[10.5px] font-normal text-tx3">
+            · {snippet}
+          </span>
+        )}
+        <ChevronRight
+          size={12}
+          strokeWidth={1.8}
+          aria-hidden="true"
+          className={cn(
+            "shrink-0 text-tx3 transition-transform duration-150",
+            !snippet && "ml-0.5",
+            open && "rotate-90"
+          )}
+        />
+      </button>
+
+      {open && trimmed && (
+        <div
+          ref={bodyRef}
+          data-message
+          className={cn(
+            "mt-1 border-l-2 pl-3 text-[11.5px] leading-[1.68] text-tx2 whitespace-pre-wrap [overflow-wrap:anywhere]",
+            streaming
+              ? "ml-2 max-h-[190px] overflow-auto border-accent/45"
+              : "ml-2 border-accent/25"
+          )}
+        >
+          {displayText}
+          {isLong && (
+            <div className="mt-1.5">
+              <button
+                type="button"
+                onClick={() => setShowFull(true)}
+                className="text-[10.5px] text-accent hover:underline"
+              >
+                {tr("展开完整思考（共 {0} 字）", trimmed.length)}
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
   );
 }

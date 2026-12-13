@@ -1,42 +1,58 @@
+import { tr } from "@/i18n";
+import { fmtDuration } from "@/lib/format";
 export interface ToolMeta {
   glyph: string;
   label: string;
 }
 
 const META: Record<string, ToolMeta> = {
-  proxy_allocate_slot: { glyph: "⇄", label: "分配代理槽位" },
-  protocol_http_request: { glyph: "⚡", label: "协议请求" },
-  browser_open_session: { glyph: "◉", label: "打开浏览器" },
-  browser_close_session: { glyph: "✕", label: "关闭浏览器" },
-  browser_goto: { glyph: "↗", label: "打开页面" },
-  browser_snapshot: { glyph: "◎", label: "页面快照" },
-  browser_click: { glyph: "⊹", label: "点击元素" },
-  browser_type: { glyph: "⌨", label: "输入文本" },
-  browser_press_key: { glyph: "↵", label: "按键" },
-  browser_scroll: { glyph: "↕", label: "滚动页面" },
-  browser_export_artifacts: { glyph: "⤓", label: "导出产物" },
-  browser_wait_for_human: { glyph: "✋", label: "等待人工" },
-  vision_solve_captcha: { glyph: "◎", label: "视觉识别验证码" },
-  captcha_driver: { glyph: "⌘", label: "验证码驱动" },
-  mail_lease_address: { glyph: "✉", label: "租用邮箱" },
-  mail_wait_verification: { glyph: "🔑", label: "等待验证码" },
-  vault_propose_credential: { glyph: "⛁", label: "提交凭据提案" },
-  document_propose_archive: { glyph: "▤", label: "提交文档提案" },
-  vault_search: { glyph: "⌕", label: "检索保险库" },
-  rea_analyze_js_bundle: { glyph: "⟨⟩", label: "分析 JS 包" },
-  rea_inspect_har_capture: { glyph: "⟨⟩", label: "检查 HAR" },
-  rea_inspect_evidence_view: { glyph: "⟨⟩", label: "查看证据" },
-  rea_call_any_tool: { glyph: "⟨⟩", label: "调用还原工具" },
-  rea_build_agent_env: { glyph: "⟨⟩", label: "构建还原环境" },
-  sandbox_fs: { glyph: "▤", label: "沙盒文件" },
-  sandbox_run_python: { glyph: "λ", label: "运行 Python" },
-  result_read: { glyph: "▷", label: "读取结果" },
-  task_checkpoint: { glyph: "⚑", label: "任务检查点" },
-  task_validate: { glyph: "✓", label: "任务校验" },
-  password_generate: { glyph: "✳", label: "生成密码" },
+  proxy_allocate_slot: { glyph: "⇄", get label() { return tr("分配代理槽位"); } },
+  protocol_http_request: { glyph: "⚡", get label() { return tr("协议请求"); } },
+  browser_open_session: { glyph: "◉", get label() { return tr("打开浏览器"); } },
+  browser_close_session: { glyph: "✕", get label() { return tr("关闭浏览器"); } },
+  browser_goto: { glyph: "↗", get label() { return tr("打开页面"); } },
+  browser_snapshot: { glyph: "◎", get label() { return tr("页面快照"); } },
+  browser_click: { glyph: "⊹", get label() { return tr("点击元素"); } },
+  browser_type: { glyph: "⌨", get label() { return tr("输入文本"); } },
+  browser_press_key: { glyph: "↵", get label() { return tr("按键"); } },
+  browser_scroll: { glyph: "↕", get label() { return tr("滚动页面"); } },
+  browser_export_artifacts: { glyph: "⤓", get label() { return tr("导出产物"); } },
+  browser_wait_for_human: { glyph: "✋", get label() { return tr("等待人工"); } },
+  vision_solve_captcha: { glyph: "◎", get label() { return tr("视觉识别验证码"); } },
+  captcha_driver: { glyph: "⌘", get label() { return tr("验证码驱动"); } },
+  mail_lease_address: { glyph: "✉", get label() { return tr("租用邮箱"); } },
+  mail_wait_verification: { glyph: "🔑", get label() { return tr("等待验证码"); } },
+  vault_propose_credential: { glyph: "⛁", get label() { return tr("提交凭据提案"); } },
+  document_propose_archive: { glyph: "▤", get label() { return tr("提交文档提案"); } },
+  vault_search: { glyph: "⌕", get label() { return tr("检索保险库"); } },
+  document_search: { glyph: "⌕", get label() { return tr("检索文档库"); } },
+  document_reference: { glyph: "▤", get label() { return tr("引用归档文档"); } },
+  vault_reference: { glyph: "⛁", get label() { return tr("引用保险库密钥"); } },
+  rea_analyze_js_bundle: { glyph: "⟨⟩", get label() { return tr("分析 JS 包"); } },
+  rea_inspect_har_capture: { glyph: "⟨⟩", get label() { return tr("检查 HAR"); } },
+  rea_inspect_evidence_view: { glyph: "⟨⟩", get label() { return tr("查看证据"); } },
+  rea_call_any_tool: { glyph: "⟨⟩", get label() { return tr("调用还原工具"); } },
+  rea_build_agent_env: { glyph: "⟨⟩", get label() { return tr("构建还原环境"); } },
+  sandbox_fs: { glyph: "▤", get label() { return tr("沙盒文件"); } },
+  sandbox_run_python: { glyph: "λ", get label() { return tr("运行 Python"); } },
+  result_read: { glyph: "▷", get label() { return tr("读取结果"); } },
+  task_checkpoint: { glyph: "⚑", get label() { return tr("任务检查点"); } },
+  task_validate: { glyph: "✓", get label() { return tr("任务校验"); } },
+  password_generate: { glyph: "✳", get label() { return tr("生成密码"); } },
 };
 
 const SECRET_HINT = /pass|pwd|secret|token/i;
+
+export function isToolResultFailure(preview: string, explicitError?: unknown): boolean {
+  if (explicitError) return true;
+  if (!preview) return false;
+  try {
+    const result = JSON.parse(preview);
+    return result?.ok === false || Boolean(result?.error) || Boolean(result?.aborted);
+  } catch {
+    return /(?:^|[{,])\s*(?:"ok"\s*:\s*false|"aborted"\s*:\s*true|"error"\s*:\s*(?!null\b|false\b|""|0\b)\S)/.test(preview);
+  }
+}
 
 function str(v: unknown) {
   return typeof v === "string" ? v : v == null ? "" : String(v);
@@ -52,7 +68,7 @@ export function describeTool(name: string, rawArgs: unknown): string {
 
   switch (name) {
     case "proxy_allocate_slot":
-      target = a.region && str(a.region) !== "any" ? `region=${str(a.region).toUpperCase()}` : "自动选路";
+      target = a.region && str(a.region) !== "any" ? `region=${str(a.region).toUpperCase()}` : tr("自动选路");
       break;
     case "protocol_http_request":
       target = `${str(a.method || "GET").toUpperCase()} ${str(a.url)}`.trim();
@@ -61,7 +77,7 @@ export function describeTool(name: string, rawArgs: unknown): string {
       target = str(a.capture_id) || "1440×900";
       break;
     case "browser_close_session":
-      target = str(a.browser_id) || "default";
+      target = str(a.browser_id) || tr("默认会话");
       break;
     case "browser_goto":
       target = str(a.url);
@@ -82,14 +98,14 @@ export function describeTool(name: string, rawArgs: unknown): string {
       break;
     case "browser_scroll": {
       const dy = Number(a.delta_y ?? 500);
-      target = `${dy >= 0 ? "向下" : "向上"} ${Math.abs(dy)}px`;
+      target = `${dy >= 0 ? tr("向下") : tr("向上")} ${Math.abs(dy)}px`;
       break;
     }
     case "browser_wait_for_human":
       target = str(a.reason).slice(0, 36);
       break;
     case "mail_lease_address":
-      target = str(a.target_scope) || "受管邮箱";
+      target = str(a.target_scope) || tr("受管邮箱");
       break;
     case "mail_wait_verification":
       target = str(a.email);
@@ -109,22 +125,47 @@ export function describeTool(name: string, rawArgs: unknown): string {
     case "rea_build_agent_env":
       target = str(a.output_dir);
       break;
-    case "sandbox_fs":
-      target = `${str(a.action || "fs")} · ${str(a.path || "/sandbox")}`;
+    case "sandbox_fs": {
+      const rawAct = str(a.action);
+      const actLabel = rawAct === "list" ? tr("列出") : rawAct === "read" ? tr("读取") : rawAct === "write" ? tr("写入") : rawAct || "fs";
+      target = `${actLabel} · ${str(a.path || "/sandbox")}`;
       break;
+    }
     case "sandbox_run_python":
-      target = str(a.script_path) || "inline.py";
+      target = str(a.script_path) || tr("内联脚本");
       break;
     case "password_generate": {
-      const len = a.length ? `${str(a.length)} 位` : "";
-      target = [len, a.exclude_ambiguous ? "排除歧义" : ""].filter(Boolean).join(" · ");
+      const len = a.length ? tr("{0} 位", str(a.length)) : "";
+      target = [len, a.exclude_ambiguous ? tr("排除歧义") : ""].filter(Boolean).join(" · ");
       break;
     }
     case "vision_solve_captcha":
-      target = str(a.kind ?? a.captcha ?? "图像验证");
+      target = str(a.kind ?? a.captcha ?? tr("图像验证"));
       break;
     case "vault_propose_credential":
       target = str(a.site);
+      break;
+    case "document_propose_archive":
+      target = str(a.title) || str(a.site);
+      break;
+    case "vault_search":
+    case "document_search":
+      target = [str(a.site), str(a.query)].filter(Boolean).join(" · ");
+      break;
+    case "document_reference":
+      target = str(a.doc_id);
+      break;
+    case "vault_reference":
+      target = [str(a.entry_id), str(a.site)].filter(Boolean).join(" · ");
+      break;
+    case "task_checkpoint":
+      target = str(a.label);
+      break;
+    case "task_validate":
+      target = str(a.goal).slice(0, 40);
+      break;
+    case "result_read":
+      target = [str(a.evidence_id), str(a.path)].filter(Boolean).join(" · ");
       break;
     default:
       break;
@@ -139,24 +180,28 @@ export function describeTool(name: string, rawArgs: unknown): string {
 
 export function fmtMs(ms: number | undefined): string {
   if (!ms || ms < 0) return "";
+  if (ms >= 60_000) return fmtDuration(ms / 1000);
   return ms >= 1000 ? `${(ms / 1000).toFixed(1)}s` : `${Math.round(ms)}ms`;
 }
 
 export function summarizeResult(toolName: string, preview: string): { ok: boolean; text: string } {
-  if (!preview) return { ok: true, text: "完成" };
+  if (!preview) return { ok: true, text: tr("完成") };
   let parsed: unknown = null;
   try {
     parsed = JSON.parse(preview);
   } catch {
-    return { ok: true, text: preview.slice(0, 60) };
+    const failure = isToolResultFailure(preview);
+    const message = /"error"\s*:\s*"([^"\\]*(?:\\.[^"\\]*)*)"/.exec(preview)?.[1];
+    if (failure) return { ok: false, text: (message || tr("工具执行失败")).slice(0, 80) };
+    return { ok: true, text: /^\s*[\[{]/.test(preview) ? tr("完成") : preview.slice(0, 60) };
   }
   const obj = (parsed && typeof parsed === "object" ? parsed : {}) as Record<string, unknown>;
   const bad = Boolean(obj.error) || obj.ok === false || Boolean(obj.aborted);
   if (bad) {
-    const msg = str(obj.error) || (obj.aborted ? "上游取消" : "失败");
+    const msg = str(obj.error) || (obj.aborted ? tr("上游取消") : tr("失败"));
     return { ok: false, text: msg.slice(0, 80) };
   }
-  if (toolName === "browser_snapshot" && obj.nodes) return { ok: true, text: `${str(obj.nodes)} 节点` };
+  if (toolName === "browser_snapshot" && obj.nodes) return { ok: true, text: tr("{0} 节点", str(obj.nodes)) };
   if (toolName === "protocol_http_request" && obj.status) return { ok: true, text: `HTTP ${str(obj.status)}` };
-  return { ok: true, text: "完成" };
+  return { ok: true, text: tr("完成") };
 }

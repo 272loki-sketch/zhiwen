@@ -1,3 +1,4 @@
+import { tr } from "@/i18n";
 export type ServerMessage = { event: string; data: any };
 
 type Listener = (msg: ServerMessage) => void;
@@ -73,7 +74,7 @@ class EventSocket {
       this.stopStallWatch();
       if (this.allow) {
         this.attempts += 1;
-        if (this.attempts >= 3) this.banner(`连接中断，正在重连（第 ${this.attempts} 次）…`);
+        if (this.attempts >= 3) this.banner(tr("连接中断，正在重连（第 {0} 次）…", this.attempts));
         this.retryTimer = window.setTimeout(() => this.connect(), this.delay());
       }
     };
@@ -97,7 +98,7 @@ class EventSocket {
     this.stopStallWatch();
     this.stallTimer = window.setInterval(() => {
       if (Date.now() - this.lastAt > WS_STALL) {
-        this.banner("连接无响应，正在重建…");
+        this.banner(tr("连接无响应，正在重建…"));
         this.connect();
       }
     }, WS_STALL_CHECK);

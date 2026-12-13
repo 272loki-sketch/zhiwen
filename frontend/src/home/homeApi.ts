@@ -1,3 +1,4 @@
+import { tr } from "@/i18n";
 import { get, listOf } from "@/lib/api";
 import { readDockerHealth } from "@/lib/health";
 import type { OverviewCounts, Prompt } from "@/lib/types";
@@ -52,21 +53,22 @@ export async function loadSystemStatus(): Promise<{
     typeof status.docker?.sandbox === "object" && status.docker.sandbox
       ? status.docker.sandbox.detail || status.docker.sandbox.status
       : "";
-  const sandboxLabel = sandboxDetail || (sandboxOk ? "容器运行中" : "未连接");
+  const sandboxLabel = () => sandboxDetail && sandboxDetail.toLowerCase() !== "ok"
+    ? sandboxDetail
+    : sandboxOk ? tr("运行正常") : tr("未连接");
   const cfInstalled = Boolean(status.runtimes?.camoufox_installed);
   return {
     status,
     lights: {
-      app: { ok: true, label: "工作台在线" },
-      sandbox: { ok: sandboxOk, label: sandboxLabel },
-      gateway: { ok: gatewayOk, label: gatewayOk ? "心跳正常" : "未连接" },
+      app: { ok: true, get label() { return tr("工作台在线"); } },
+      sandbox: { ok: sandboxOk, get label() { return sandboxLabel(); } },
+      gateway: { ok: gatewayOk, get label() { return gatewayOk ? tr("心跳正常") : tr("未连接"); } },
       camoufox: {
         ok: cfInstalled,
-        label: !cfInstalled
-          ? "未安装"
-          : status.runtimes?.camoufox_update_available
-            ? "有可用更新"
-            : "已就绪",
+        get label() {
+          if (!cfInstalled) return tr("未安装");
+          return status.runtimes?.camoufox_update_available ? tr("有可用更新") : tr("已就绪");
+        },
       },
     },
   };

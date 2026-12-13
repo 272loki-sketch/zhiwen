@@ -1,3 +1,4 @@
+import { tr } from "@/i18n";
 export const VAULT_KINDS = ["account", "api_key", "token", "cookie"] as const;
 export type VaultKind = (typeof VAULT_KINDS)[number];
 
@@ -5,16 +6,16 @@ export const VAULT_STATUSES = ["active", "review", "expired"] as const;
 export type VaultStatus = (typeof VAULT_STATUSES)[number];
 
 export const KIND_LABEL: Record<string, string> = {
-  account: "账号",
-  api_key: "密钥",
-  token: "令牌",
+  get account() { return tr("账号"); },
+  get api_key() { return tr("密钥"); },
+  get token() { return tr("令牌"); },
   cookie: "Cookie",
 };
 
 export const STATUS_LABEL: Record<string, string> = {
-  active: "有效",
-  review: "待复核",
-  expired: "已失效",
+  get active() { return tr("有效"); },
+  get review() { return tr("待复核"); },
+  get expired() { return tr("已失效"); },
 };
 
 export const STATUS_TONE: Record<string, "ok" | "warn" | "err"> = {
