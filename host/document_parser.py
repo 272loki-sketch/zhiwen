@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import json
 import re
 from typing import Any
 from urllib.parse import urlparse
 
 MAX_UPLOAD_BYTES = 512 * 1024  # 512 KB
 _ALLOWED_EXTENSIONS = (".md", ".markdown")
+JINGHONG_DOC_FORMAT = "jinghong-doc/v1"
+_FRONTMATTER_RE = re.compile(r"^---\n([\s\S]*?)\n---(?:\n+|$)")
 
 # Matches inline key=value / key: value assignments for credential-like keys.
 _SECRET_ASSIGN_RE = re.compile(
@@ -245,11 +248,131 @@ def _parse_tags(section_lines: list[str]) -> list[str]:
     return tags
 
 
+def _parse_frontmatter_scalar(raw: str) -> Any:
+    s = raw.strip()
+    if not s:
+        return ""
+    if (s.startswith('"') and s.endswith('"')) or (s.startswith("[") and s.endswith("]")):
+        try:
+            return json.loads(s)
+        except ValueError:
+            pass
+    if len(s) >= 2 and s[0] == "'" and s[-1] == "'":
+        return s[1:-1].replace("''", "'")
+    return s
+
+
+def _parse_frontmatter_block(block: str) -> dict[str, Any]:
+    """Parse flat YAML frontmatter key/value pairs (supports JSON strings/arrays and `- item` lists)."""
+    data: dict[str, Any] = {}
+    current_list_key = ""
+    for raw_line in block.split("\n"):
+        line = raw_line.rstrip()
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if current_list_key and re.match(r"^\s*-\s+", line):
+            item_raw = re.sub(r"^\s*-\s+", "", line, count=1).strip()
+            val = _parse_frontmatter_scalar(item_raw)
+            if isinstance(data.get(current_list_key), list):
+                data[current_list_key].append(str(val).strip())
+            continue
+        m = re.match(r"^([A-Za-z_][A-Za-z0-9_-]*)\s*:\s*(.*)$", stripped)
+        if not m:
+            current_list_key = ""
+            continue
+        key = m.group(1).strip().lower()
+        rest = m.group(2).strip()
+        if not rest:
+            data[key] = []
+            current_list_key = key
+        else:
+            current_list_key = ""
+            data[key] = _parse_frontmatter_scalar(rest)
+    return data
+
+
+def _parse_jinghong_frontmatter_doc(fm_block: str, body: str) -> dict[str, Any]:
+    """Strictly parse a document exported by jinghong (`format: jinghong-doc/v1`)."""
+    meta = _parse_frontmatter_block(fm_block)
+    fmt = str(meta.get("format") or "").strip().lower()
+    if fmt != JINGHONG_DOC_FORMAT:
+        raise ValueError(
+            f"文档头部的 format 字段不是受支持的内置格式（需要 format: {JINGHONG_DOC_FORMAT}），已拒绝入库"
+        )
+
+    errors: list[str] = []
+
+    raw_title = meta.get("title")
+    title = str(raw_title if not isinstance(raw_title, list) else "").strip()
+    if not title:
+        errors.append("缺少 title 字段")
+    elif title.lower() in _TEMPLATE_TITLES:
+        errors.append("title 仍为默认模板占位文案，请改为实际文档标题")
+
+    raw_site = meta.get("site")
+    site_text = str(raw_site if not isinstance(raw_site, list) else "").strip()
+    site = _normalize_site_value(site_text) if site_text else ""
+    if not site_text:
+        errors.append("缺少 site 字段")
+    elif not site:
+        errors.append("site 格式无效，请填写有效域名（如 example.com）")
+
+    raw_summary = meta.get("summary")
+    summary = str(raw_summary if not isinstance(raw_summary, list) else "").strip()
+    if summary.lower() in _TEMPLATE_SUMMARY_HINTS:
+        errors.append("summary 仍为默认模板占位文案，请填写实际摘要")
+
+    raw_conf = meta.get("confidence")
+    conf_text = str(raw_conf if not isinstance(raw_conf, list) else "").strip()
+    confidence = "medium"
+    if conf_text:
+        try:
+            confidence = _parse_confidence([conf_text])
+        except ValueError as exc:
+            errors.append(str(exc))
+
+    raw_tags = meta.get("tags")
+    tags: list[str] = []
+    if isinstance(raw_tags, list):
+        tags = _parse_tags([str(item) for item in raw_tags])
+    elif isinstance(raw_tags, str) and raw_tags.strip():
+        tags = _parse_tags([raw_tags])
+
+    clean_body = body.strip()
+    if not clean_body:
+        errors.append("文档正文为空")
+
+    if errors:
+        raise ValueError("文档不符合 jinghong-doc/v1 内置格式，已拒绝入库：" + "；".join(errors))
+
+    secret_hit = find_archive_secret_hit("\n".join((title, summary, clean_body)))
+    if secret_hit:
+        raise ValueError(
+            f"敏感扫描命中（{secret_hit[0]} 后跟明文赋值），已拒绝入库。"
+            "请删除明文凭据并改为引用保险库条目 ID（如 vault_xxx）或占位符。"
+        )
+
+    return {
+        "site": site,
+        "title": title[:200],
+        "summary": summary[:1000],
+        "body_md": clean_body,
+        "confidence": confidence,
+        "tags": tags,
+        "sections": ["frontmatter"],
+    }
+
+
 def parse_builtin_document(content: str, *, filename: str = "") -> dict[str, Any]:
-    """Strictly parse a Markdown file conforming to jinghong's built-in research document template.
+    """Strictly parse a Markdown file conforming to jinghong's built-in research document formats.
+
+    Supports:
+    1. jinghong export frontmatter (`format: jinghong-doc/v1` + `site`/`title`/`summary`/`confidence`/`tags`);
+    2. jinghong built-in Markdown template (`# 标题` + `## 站点` + `## 摘要` + built-in body sections).
 
     Raises `ValueError` with a detailed Chinese explanation if the document does not conform
-    to the built-in format or contains plaintext secrets.
+    to either built-in format or contains plaintext secrets.
     """
     clean_name = (filename or "").strip()
     if clean_name:
@@ -268,6 +391,10 @@ def parse_builtin_document(content: str, *, filename: str = "") -> dict[str, Any
     text = content.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n").strip()
     if not text:
         raise ValueError("文档内容为空，已拒绝入库")
+
+    fm_match = _FRONTMATTER_RE.match(text)
+    if fm_match:
+        return _parse_jinghong_frontmatter_doc(fm_match.group(1), text[fm_match.end():])
 
     title = ""
     sections: dict[str, list[str]] = {}

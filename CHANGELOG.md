@@ -3,6 +3,17 @@
 本文件记录 `jinghong` 的版本变更。每次发布同时在 GitHub Releases 打标签，
 应用内的「版本与环境 → 版本更新日志」会读取本文件。
 
+## v1.5.2 · 2026-12-13
+
+**文档导出与导入无损闭环（`jinghong-doc/v1`）**
+
+### 优化与修复
+
+- **导出 Markdown 自动附带内置元数据头**：文档管理点击「下载 Markdown」时自动写入 `format: jinghong-doc/v1` YAML frontmatter（完整保留 `site`、`title`、`summary`、`confidence`、`tags`），正文原样保留，解决此前 AI 归档文档导出后因缺少站点/摘要元数据而无法重新导入的问题。
+- **上传解析同时严格支持导出格式与内置模板**：`POST /api/documents/upload` 与 `host/document_parser.py` 新增对 `format: jinghong-doc/v1` 导出文档的严格解析（入库时自动剥离元数据头避免正文重复显示，校验站点域名、标题、正文与明文敏感扫描），同时保留对内置 Markdown 模板格式的校验；无 `format: jinghong-doc/v1` 的第三方 frontmatter 或非标准文档仍严格拒绝入库。
+
+> 提示：本版本无 Docker 镜像层与依赖变更，运行 `v1.5.0` / `v1.5.1` 的实例可直接在「系统设置 → 版本与环境」中一键热更新。
+
 ## v1.5.1 · 2026-12-13
 
 **内置格式文档上传、验收状态修正与敏感扫描优化**

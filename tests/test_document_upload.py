@@ -257,3 +257,49 @@ def test_documents_upload_api_creates_new_site_and_groups_existing(tmp_path: Pat
         assert len(listing["sites"]) == 1
         assert listing["sites"][0]["site"] == "app.scaledown.ai"
         assert listing["sites"][0]["count"] == 2
+
+
+def test_parse_jinghong_export_frontmatter_roundtrip_and_strict_rejection() -> None:
+    exported = """---
+format: jinghong-doc/v1
+site: "hoonify.com"
+title: "Hoonify 福利活动与门槛 · 可复现结论文档（v2.1）"
+summary: "福利本质是 $10 一次性试用额度（需手动领），门槛低到只需邮箱验证。"
+confidence: "high"
+tags: ["QA", "福利活动", "协议逆向"]
+---
+
+> **修订说明**：本版为修订版。
+
+# Hoonify 福利活动与门槛 · 可复现结论文档
+
+## 0. 一页速览
+
+1. `POST /api/billing/free-credit/claim` → `{"amount":10}`
+2. 401 `{"code":"email_verification_required","pendingAuthenticationToken":"…"}`
+"""
+    parsed = parse_builtin_document(exported, filename="hoonify.md")
+    assert parsed["site"] == "hoonify.com"
+    assert parsed["title"] == "Hoonify 福利活动与门槛 · 可复现结论文档（v2.1）"
+    assert "$10" in parsed["summary"]
+    assert parsed["confidence"] == "high"
+    assert parsed["tags"] == ["QA", "福利活动", "协议逆向"]
+    # Stored body_md must not repeat the frontmatter block
+    assert not parsed["body_md"].startswith("---")
+    assert "## 0. 一页速览" in parsed["body_md"]
+
+    # Arbitrary non-jinghong YAML frontmatter (e.g. blog post) must be rejected
+    blog = "---\ntitle: My Blog Post\ndate: 2026-12-13\n---\n\nHello world\n"
+    with pytest.raises(ValueError, match="jinghong-doc/v1"):
+        parse_builtin_document(blog, filename="blog.md")
+
+    # Missing site in jinghong-doc/v1 must be rejected
+    no_site = '---\nformat: jinghong-doc/v1\ntitle: "Test"\nsite: ""\n---\n\nBody\n'
+    with pytest.raises(ValueError, match="缺少 site"):
+        parse_builtin_document(no_site, filename="nosite.md")
+
+    # Plaintext secret inside jinghong-doc/v1 body must still be rejected
+    leaked = exported + "\npassword=RealLeakedPass99!\n"
+    with pytest.raises(ValueError, match="敏感扫描命中"):
+        parse_builtin_document(leaked, filename="leaked.md")
+
