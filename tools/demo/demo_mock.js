@@ -772,20 +772,47 @@
     }
     if (route === "/api/documents/upload" && method === "POST") {
       const text = String(body.content || "").trim();
-      const titleMatch = text.match(/^#\s+(.+)$/m);
-      const siteMatch = text.match(/^##\s+(?:站点|Site)\s*\n+>\s*([^\n]+)/im) || text.match(/^##\s+(?:站点|Site)\s*\n+([^\n#]+)/im);
-      const sumMatch = text.match(/^##\s+(?:摘要|Summary)\s*\n+>\s*([^\n]+)/im) || text.match(/^##\s+(?:摘要|Summary)\s*\n+([^\n#]+)/im);
-      if (!titleMatch || !siteMatch || !sumMatch) {
-        return jsonResponse({ detail: "文档不符合内置格式，已拒绝入库（需包含 # 标题、## 站点、## 摘要 与内置正文章节）。" }, 400);
+      const fm = text.match(/^---\n([\s\S]*?)\n---(?:\n+|$)/);
+      let site = "";
+      let title = "";
+      let summary = "";
+      let bodyMd = text;
+      if (fm) {
+        const block = fm[1];
+        if (!/^\s*format\s*:\s*["']?jinghong-doc\/v1["']?\s*$/im.test(block)) {
+          return jsonResponse({ detail: "文档头部的 format 字段不是受支持的内置格式（需要 format: jinghong-doc/v1），已拒绝入库" }, 400);
+        }
+        const pick = (k) => {
+          const m = block.match(new RegExp(`^\\s*${k}\\s*:\\s*(.+)$`, "im"));
+          if (!m) return "";
+          const raw = m[1].trim();
+          try { return raw.startsWith('"') ? JSON.parse(raw) : raw; } catch { return raw.replace(/^["']|["']$/g, ""); }
+        };
+        site = pick("site").replace(/^https?:\/\//i, "").split("/")[0].toLowerCase();
+        title = pick("title");
+        summary = pick("summary");
+        bodyMd = text.slice(fm[0].length).trim();
+        if (!site || !title || !bodyMd) {
+          return jsonResponse({ detail: "文档不符合 jinghong-doc/v1 内置格式，已拒绝入库" }, 400);
+        }
+      } else {
+        const titleMatch = text.match(/^#\s+(.+)$/m);
+        const siteMatch = text.match(/^##\s+(?:站点|Site)\s*\n+>\s*([^\n]+)/im) || text.match(/^##\s+(?:站点|Site)\s*\n+([^\n#]+)/im);
+        const sumMatch = text.match(/^##\s+(?:摘要|Summary)\s*\n+>\s*([^\n]+)/im) || text.match(/^##\s+(?:摘要|Summary)\s*\n+([^\n#]+)/im);
+        if (!titleMatch || !siteMatch || !sumMatch) {
+          return jsonResponse({ detail: "文档不符合内置格式，已拒绝入库（需包含 # 标题、## 站点、## 摘要 与内置正文章节）。" }, 400);
+        }
+        site = siteMatch[1].trim().replace(/^https?:\/\//i, "").split("/")[0].toLowerCase();
+        title = titleMatch[1].trim();
+        summary = sumMatch[1].trim();
       }
-      const site = siteMatch[1].trim().replace(/^https?:\/\//i, "").split("/")[0].toLowerCase();
       const existed = demo.documents.some((d) => (d.site || "").toLowerCase() === site);
       const doc = {
         id: randomId("doc_"),
         site,
-        title: titleMatch[1].trim(),
-        summary: sumMatch[1].trim(),
-        body_md: text,
+        title,
+        summary,
+        body_md: bodyMd,
         tags: [],
         version: 1,
         confidence: "medium",

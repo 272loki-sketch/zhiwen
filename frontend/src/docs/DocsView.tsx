@@ -264,7 +264,24 @@ export function DocsView() {
 
   const download = () => {
     if (!detail) return;
-    const blob = new Blob([detail.body_md || ""], { type: "text/markdown;charset=utf-8" });
+    const yamlStr = (v: string) => JSON.stringify(String(v ?? "").replace(/\r?\n+/g, " ").trim());
+    const rawBody = (detail.body_md || "").replace(/^\ufeff/, "").replace(/\r\n/g, "\n");
+    const strippedBody = rawBody.replace(/^---\n[\s\S]*?\n---(?:\n+|$)/, "").trim();
+    const tags = Array.isArray(detail.tags) ? detail.tags.filter(Boolean) : [];
+    const exported = [
+      "---",
+      "format: jinghong-doc/v1",
+      `site: ${yamlStr(detail.site || "")}`,
+      `title: ${yamlStr(detail.title || "")}`,
+      `summary: ${yamlStr(detail.summary || "")}`,
+      `confidence: ${yamlStr(detail.confidence || "medium")}`,
+      `tags: ${JSON.stringify(tags)}`,
+      "---",
+      "",
+      strippedBody,
+      "",
+    ].join("\n");
+    const blob = new Blob([exported], { type: "text/markdown;charset=utf-8" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
@@ -602,10 +619,9 @@ export function DocsView() {
             <div className="rounded-md border border-line bg-panel2/60 px-3 py-2.5 text-[10.5px] leading-relaxed text-tx2">
               <div className="mb-1 font-medium text-tx">{tr("内置格式要求")}</div>
               <ul className="ml-4 list-disc space-y-0.5 text-tx3">
-                <li>{tr("包含一级标题（# 文档标题），不能保留默认模板标题")}</li>
-                <li>{tr("包含「## 站点」（或 ## Site）章节并填写有效域名（如 example.com）")}</li>
-                <li>{tr("包含「## 摘要」（或 ## Summary）章节并填写非空摘要")}</li>
-                <li>{tr("至少包含一个非空内置正文章节（## 关键信息 / ## 操作步骤 / ## 风险与备注 / ## 证据）")}</li>
+                <li>{tr("支持直接导入从 jinghong 导出的文档（含 format: jinghong-doc/v1 元数据头）")}</li>
+                <li>{tr("或按内置模板编写：一级标题（# 文档标题）+「## 站点」有效域名 +「## 摘要」")}</li>
+                <li>{tr("模板方式需至少包含一个非空内置正文章节（## 关键信息 / ## 操作步骤 / ## 风险与备注 / ## 证据）")}</li>
                 <li>{tr("可选「## 标签」「## 置信度」（low / medium / high）；正文禁止包含明文凭据")}</li>
               </ul>
             </div>
