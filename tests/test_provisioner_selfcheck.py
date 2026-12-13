@@ -202,3 +202,86 @@ def test_camoufox_repair_launch_failure_keeps_filesystem_ok(tmp_path: Path, monk
     assert st["ok"] is True
     assert st["launch_ok"] is False
     assert "libnss3" in st["launch_detail"]
+
+
+def test_semver_prerelease_numeric_comparison() -> None:
+    from host.app_updater import is_newer_version
+
+    assert is_newer_version("159.0-beta.10", "159.0-beta.9") is True
+    assert is_newer_version("159.0-beta.9", "159.0-beta.10") is False
+    assert is_newer_version("159.0-beta.100", "159.0-beta.44") is True
+    assert is_newer_version("159.0-beta.44", "158.0.1-beta.41") is True
+    assert is_newer_version("158.0.1-beta.41", "159.0-beta.44") is False
+    assert is_newer_version("159.0-beta.44", "v159.0-beta.44") is False
+    assert is_newer_version("159.0.0-beta.44", "159.0-beta.44") is False
+    assert is_newer_version("159.0", "159.0-beta.44") is True
+    assert is_newer_version("159.0-rc.1", "159.0-beta.44") is True
+    assert is_newer_version("159.0-beta.1", "159.0-alpha.26") is True
+
+
+def test_camoufox_check_update_filters_camoucat_and_picks_highest(tmp_path: Path, monkeypatch) -> None:
+    import host.camoufox_provisioner as cp
+
+    prov = _install_fake_camoufox(tmp_path)
+    active = prov.camoufox_dir / "v158.0.1-beta.41"
+
+    fake_releases = [
+        # Newer tag but renamed to camoucat-* (lacks camoufox-bin) -> must be ignored
+        {
+            "tag_name": "v159.0-beta.46",
+            "draft": False,
+            "assets": [
+                {"name": "camoucat-159.0-beta.46-lin.arm64.zip"},
+                {"name": "camoucat-159.0-beta.46-lin.x86_64.zip"},
+            ],
+        },
+        # Older backport published later than beta.44 -> must NOT beat beta.44
+        {
+            "tag_name": "v159.0-beta.9",
+            "draft": False,
+            "assets": [
+                {"name": "camoufox-159.0-beta.9-lin.arm64.zip"},
+                {"name": "camoufox-159.0-beta.9-lin.x86_64.zip"},
+            ],
+        },
+        # Highest compatible camoufox-* release
+        {
+            "tag_name": "v159.0-beta.44",
+            "draft": False,
+            "assets": [
+                {"name": "camoufox-159.0-beta.44-lin.arm64.zip"},
+                {"name": "camoufox-159.0-beta.44-lin.x86_64.zip"},
+            ],
+        },
+    ]
+
+    class _Resp:
+        status_code = 200
+
+        def json(self):
+            return fake_releases
+
+    class _Client:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def get(self, url, headers=None):
+            return _Resp()
+
+    monkeypatch.setattr(cp.httpx, "AsyncClient", _Client)
+    st = asyncio.run(prov.check_update_async())
+    assert st["version"] == "158.0.1-beta.41"
+    assert st["latest_version"] == "159.0-beta.44"
+    assert st["update_available"] is True
+
+    # When already on 159.0-beta.44, update_available must be False
+    (active / "version.json").write_text('{"version": "159.0", "build": "beta.44"}', encoding="utf-8")
+    st2 = asyncio.run(prov.status_async())
+    assert st2["version"] == "159.0-beta.44"
+    assert st2["update_available"] is False
