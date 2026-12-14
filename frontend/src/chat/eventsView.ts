@@ -1,6 +1,6 @@
 import { useMemo } from "react";
 import { useEvents } from "@/stores/events";
-import type { ReferenceRef, Turn, ToolCall, TurnStep } from "@/lib/types";
+import type { ChatReference, ReferenceRef, Turn, ToolCall, TurnStep } from "@/lib/types";
 import { isToolResultFailure } from "./toolMeta";
 
 export interface ToolView extends ToolCall {
@@ -20,6 +20,7 @@ export interface TurnView {
   reasoning: string;
   tools: ToolView[];
   steps?: TurnStep[];
+  references?: ChatReference[];
   hitl?: { reason: string; at: number };
   reference?: ReferenceRef;
   proposals?: Turn["proposals"];

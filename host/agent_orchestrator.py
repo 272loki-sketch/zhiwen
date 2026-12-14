@@ -79,6 +79,7 @@ Environment & Capabilities:
    - NEVER retain local/sandbox evidence in archived documents: do NOT include `/sandbox/artifacts/...`, `/sandbox/tmp/...`, `/sandbox/workspace/...` paths, local HAR/screenshot/script path indexes, or raw response/evidence dumps. Intermediate files are auto-cleaned when the task finishes.
    - A single reply is capped by the provider's `max_tokens`. Never dump a long report directly in chat text: submit the concise structured report via `document_propose_archive`, then reply in chat with a brief verdict and proposal ID. For large non-documentation data exports explicitly requested by the operator (e.g. `.json` / `.csv`), write them in chunks of 100–200 lines via `sandbox_fs`.
    - If a reply was cut off by `finish_reason=length`, do NOT re-emit the same content. Switch to concise `document_propose_archive` (for documents) or chunked data writes (only for explicitly requested non-doc deliverables).
+   - Approval proposal discipline (禁止重复与草稿式提案): before calling `vault_propose_credential` or `document_propose_archive`, verify EVERY field (site domain, account/email, exact verified secret from `password_generate` or observed response — NEVER placeholders or `{{vault:...}}`, accurate label/note/title). Submit ONCE per distinct verified credential or document. If you later need to fix a mistake in a pending proposal you already submitted during this run, pass `replace_proposal_id="<proposal_id>"` to overwrite it in-place — NEVER stack multiple pending proposals or tell the operator to ignore earlier ones.
 10. Parallel Tool Calls Within One Turn (同轮多工具):
    - Emit independent work in the SAME turn and let the scheduler run it concurrently. Calls that touch the same `browser_id`, the same file path, the same proxy slot or the same mailbox are automatically serialized in the order you wrote them, so there is no need to split them across turns.
    - To force an ordering the scheduler cannot infer, add `"_depends_on": ["<earlier tool_call id>"]` to the dependent call. Use `"_join": "all_settled"` on a step that must still run when a sibling failed (e.g. writing a final summary after a partially failed batch, or exporting evidence after a timeout).
@@ -333,20 +334,26 @@ def get_workbench_tools_schema() -> list[dict[str, Any]]:
         {
             "name": "vault_propose_credential",
             "description": (
-                "Submit a credential for the user's vault. This only creates a pending proposal: writing to the "
-                "vault requires the user's review and approval in the 待审核 page, and the agent can never write "
-                "an entry directly. The secret is stored encrypted with the proposal and is never read back; do "
-                "not attempt to retrieve it. Put only non-secret metadata (email, username, key name) in `account`."
+                "Submit a verified credential for the user's vault (creates ONE pending proposal for review in 待审核; "
+                "the agent never writes directly to the vault). Verify site, account, and exact secret BEFORE calling — "
+                "NEVER submit placeholders, masked values, or {{vault:...}} handles, and NEVER submit duplicate drafts. "
+                "Re-submitting for the same (site, kind, account) in the same run updates the existing pending proposal "
+                "in-place; to correct a different field (such as a wrong account or site) on an earlier pending proposal "
+                "from this run, pass `replace_proposal_id`."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "site": {"type": "string", "description": "Target site, e.g. 'northstar.example'."},
+                    "site": {"type": "string", "description": "Target site domain, e.g. 'aws.amazon.com'."},
                     "kind": {"type": "string", "enum": ["account", "api_key", "token", "cookie"]},
                     "label": {"type": "string", "description": "Entry name shown to the user, e.g. '管理员账号'."},
                     "account": {"type": "string", "description": "Email/username/key name. NOT the secret itself."},
-                    "secret": {"type": "string", "description": "The secret value (password/token). Encrypted at rest, never returned."},
+                    "secret": {"type": "string", "description": "The exact verified secret value (password/token). Encrypted at rest, never returned."},
                     "note": {"type": "string", "description": "Optional usage note for the reviewer."},
+                    "replace_proposal_id": {
+                        "type": "string",
+                        "description": "Optional pending proposal_id from this run to overwrite in-place when correcting an earlier submission.",
+                    },
                 },
                 "required": ["site", "kind", "label", "account", "secret"],
             },
@@ -355,11 +362,12 @@ def get_workbench_tools_schema() -> list[dict[str, Any]]:
             "name": "document_propose_archive",
             "description": (
                 "Propose a research document for the Document Library (the ONLY place documentation may be persisted; "
-                "NEVER write .md/report files to local /sandbox). This creates a pending proposal for user review. "
+                "NEVER write .md/report files to local /sandbox). Creates a pending proposal for user review. "
                 "The document MUST focus strictly on key analysis, verified conclusions, and reusable core code "
                 "implementation (fenced code block with placeholders or vault_xxx IDs, zero plaintext secrets). "
                 "Do NOT include local/sandbox evidence paths (/sandbox/artifacts/..., /sandbox/tmp/..., /sandbox/workspace/...) "
-                "or raw evidence path indexes — calls containing local /sandbox/ paths or plaintext secrets are rejected."
+                "or raw evidence path indexes — calls containing local /sandbox/ paths or plaintext secrets are rejected. "
+                "To revise an earlier pending document proposal from this run, pass `replace_proposal_id` instead of creating duplicates."
             ),
             "parameters": {
                 "type": "object",
@@ -377,6 +385,10 @@ def get_workbench_tools_schema() -> list[dict[str, Any]]:
                     },
                     "tags": {"type": "array", "items": {"type": "string"}},
                     "confidence": {"type": "string", "enum": ["low", "medium", "high"]},
+                    "replace_proposal_id": {
+                        "type": "string",
+                        "description": "Optional pending proposal_id from this run to overwrite in-place when revising an earlier draft.",
+                    },
                 },
                 "required": ["site", "title", "body_md"],
             },
@@ -648,6 +660,43 @@ _TITLE_LABEL_PREFIX_RE = re.compile(
 
 _VAULT_ENTRY_KINDS = ("account", "api_key", "token", "cookie")
 _DOC_CONFIDENCE_LEVELS = ("low", "medium", "high")
+_PLACEHOLDER_SECRET_EXACT = frozenset(
+    {
+        "redacted",
+        "[redacted]",
+        "[masked]",
+        "masked",
+        "placeholder",
+        "tbd",
+        "todo",
+        "n/a",
+        "none",
+        "null",
+        "unknown",
+        "changeme",
+        "password",
+        "your_password",
+        "your_api_key",
+        "待填写",
+        "未设置",
+        "已脱敏",
+    }
+)
+_ANGLE_PLACEHOLDER_RE = re.compile(r"^<[^<>\s]{1,40}>$")
+_MASKED_SECRET_RE = re.compile(r"^(?:[\*•·]{3,}|[^\s]{1,6}(?:\*{3,}|•{3,})|[^\s]{6}\.{3}[^\s]{4})$")
+
+
+def _validate_proposed_secret(secret: str) -> str | None:
+    """Reject empty, redacted, vault-handle, masked, or obvious placeholder values before creating a proposal."""
+    raw = (secret or "").strip()
+    if not raw:
+        return "secret 不能为空；请提供需要保存的真实凭据值。"
+    if "{{vault:" in raw.lower():
+        return "secret 不能是脱敏占位符或保险库句柄（{{vault:...}}），请传入本次实际生成或获取的明文凭据值。"
+    low = raw.lower()
+    if low in _PLACEHOLDER_SECRET_EXACT or _ANGLE_PLACEHOLDER_RE.fullmatch(raw) or _MASKED_SECRET_RE.fullmatch(raw):
+        return "secret 疑似占位符或脱敏掩码，已拒绝创建待审核提案；请先核实真实凭据值后再提交。"
+    return None
 
 
 def _trim_display_width(text: str, max_units: int = 34) -> str:
@@ -1474,6 +1523,7 @@ class AgentOrchestrator:
             "reference_requested",
             "reference_decision",
             "reference_timeout",
+            "reference_used",
             "task_checkpoint",
             "task_validation",
             "task_completion",
@@ -1557,7 +1607,7 @@ class AgentOrchestrator:
         run.vault_handles = {
             h: grant for h, grant in run.vault_handles.items() if grant.scope == "session"
         }
-        self._accept_reference_picks(run, reference_targets)
+        picked_refs = self._accept_reference_picks(run, reference_targets)
         content = prompt
         if run.reference_picks:
             lines = [
@@ -1568,12 +1618,18 @@ class AgentOrchestrator:
                 + "\n\n[操作员手动引用] 以下目标已由操作员选定并授权本次读取，可直接用对应工具引用：\n"
                 + "\n".join(lines)
             )
-        run.messages.append({"role": "user", "content": content, "ts": time.time()})
+        user_msg: dict[str, Any] = {"role": "user", "content": content, "ts": time.time()}
+        if picked_refs:
+            user_msg["references"] = picked_refs
+        run.messages.append(user_msg)
         run.validation_attempted = False
         run.validation_passed = False
         run.tools_executed = False
         run.truncation_retried = False
-        self._record_event(run, "user_message", {"content": prompt})
+        user_event: dict[str, Any] = {"content": prompt}
+        if picked_refs:
+            user_event["references"] = picked_refs
+        self._record_event(run, "user_message", user_event)
         effective_max_steps = max(0, int(max_steps or 0))
         run.task = asyncio.create_task(self._agent_loop(run, max_steps=effective_max_steps))
         if is_new_run and prompt.strip():
@@ -1689,35 +1745,66 @@ class AgentOrchestrator:
         """Answer a `document_reference` / `vault_reference` authorization prompt."""
         return self._resolve_reference_approval(run_id, decision=decision, scope=scope, request_id=request_id)
 
-    def _accept_reference_picks(self, run: ActiveRunState, targets: list[dict[str, str]] | None) -> None:
+    def _accept_reference_picks(
+        self, run: ActiveRunState, targets: list[dict[str, str]] | None
+    ) -> list[dict[str, str]]:
         """Pre-authorize document/vault ids the operator picked in the composer.
 
         Only ids that actually resolve to a stored record are kept, so a bogus pick cannot
         turn into a blanket grant. Picks last for one turn: `_authorize_reference` pops them.
+        Returns non-secret metadata for rendering in the chat transcript.
         """
         run.reference_picks = {}
+        resolved: list[dict[str, str]] = []
+        seen_ids: set[str] = set()
         for item in (targets or [])[:20]:
             if not isinstance(item, dict):
                 continue
             rid = str(item.get("id") or "").strip()
             kind = str(item.get("kind") or "").strip()
-            if not rid:
+            if not rid or rid in seen_ids:
                 continue
             try:
                 if kind == "vault" or rid.startswith(("vault_", "cred_")):
-                    if self.store.get_vault_entry(rid, reveal=False):
+                    entry = self.store.get_vault_entry(rid, reveal=False)
+                    if entry:
                         run.reference_picks[rid] = "vault"
+                        seen_ids.add(rid)
+                        ref_item: dict[str, str] = {
+                            "id": rid,
+                            "kind": "vault",
+                            "label": str(entry.get("label") or entry.get("site") or rid)[:160],
+                            "site": str(entry.get("site") or "")[:120],
+                        }
+                        ekind = str(entry.get("kind") or "").strip()[:32]
+                        if ekind:
+                            ref_item["entry_kind"] = ekind
+                        acct_masked = mask_secret(str(entry.get("account") or ""))
+                        if acct_masked:
+                            ref_item["account_masked"] = acct_masked
+                        resolved.append(ref_item)
                 elif kind == "document" or rid.startswith("doc_"):
-                    if self.store.get_document(rid):
+                    doc = self.store.get_document(rid)
+                    if doc:
                         run.reference_picks[rid] = "document"
+                        seen_ids.add(rid)
+                        resolved.append(
+                            {
+                                "id": rid,
+                                "kind": "document",
+                                "label": str(doc.get("title") or rid)[:160],
+                                "site": str(doc.get("site") or "")[:120],
+                            }
+                        )
             except (ValueError, KeyError):
                 continue
-        if run.reference_picks:
+        if resolved:
             self._record_event(
                 run,
                 "reference_picked",
-                {"targets": [{"id": k, "kind": v} for k, v in run.reference_picks.items()]},
+                {"targets": resolved},
             )
+        return resolved
 
     def _resolve_reference_approval(
         self, run_id: str, decision: str, scope: str = "once", *, request_id: str = ""
@@ -2149,40 +2236,66 @@ class AgentOrchestrator:
                     end_mono = reasoning_ended_at if reasoning_ended_at is not None else time.monotonic()
                     reasoning_ms = max(1, round((end_mono - reasoning_started_at) * 1000))
 
+                for tc in llm_resp.tool_calls or []:
+                    if (
+                        tc.name == "vault_propose_credential"
+                        and isinstance(tc.arguments, dict)
+                        and tc.arguments.get("secret")
+                        and _validate_proposed_secret(str(tc.arguments["secret"])) is None
+                    ):
+                        run.seen_vault_secrets[f"proposal_{tc.id[:8]}"] = str(tc.arguments["secret"])
+
+                pre_redaction_pairs = self._collect_redaction_pairs(run)
+                safe_assistant_content = (
+                    redact_secret_values(llm_resp.content, pre_redaction_pairs)
+                    if pre_redaction_pairs and llm_resp.content
+                    else llm_resp.content
+                )
+                safe_assistant_reasoning = (
+                    redact_secret_values(llm_resp.reasoning, pre_redaction_pairs)
+                    if pre_redaction_pairs and llm_resp.reasoning
+                    else llm_resp.reasoning
+                )
+
                 assistant_msg: dict[str, Any] = {
                     "role": "assistant",
-                    "content": llm_resp.content,
+                    "content": safe_assistant_content,
                     "ts": time.time(),
                     "step": step_idx,
                     "msg_id": msg_id,
                 }
-                if llm_resp.reasoning:
-                    assistant_msg["reasoning"] = llm_resp.reasoning
+                if safe_assistant_reasoning:
+                    assistant_msg["reasoning"] = safe_assistant_reasoning
                     if reasoning_ms > 0:
                         assistant_msg["reasoning_ms"] = reasoning_ms
                 if llm_resp.tool_calls:
-                    assistant_msg["tool_calls"] = [tc.to_dict() for tc in llm_resp.tool_calls]
+                    # Redact proposed secrets unconditionally BEFORE appending to run.messages
+                    # so failed, rejected, or cancelled proposals never persist plaintext secrets.
+                    assistant_msg["tool_calls"] = redact_secret_values(
+                        [tc.to_dict() for tc in llm_resp.tool_calls],
+                        pre_redaction_pairs,
+                    )
                 run.messages.append(assistant_msg)
 
-                if llm_resp.reasoning:
+                if safe_assistant_reasoning:
                     self._record_event(
                         run,
                         "reasoning",
                         {
                             "step": step_idx,
                             "msg_id": msg_id,
-                            "text": llm_resp.reasoning[:4000],
+                            "text": safe_assistant_reasoning[:4000],
                             "duration_ms": reasoning_ms,
                         },
                     )
-                if llm_resp.content:
+                if safe_assistant_content:
                     self._record_event(
                         run,
                         "assistant_message",
                         {
                             "step": step_idx,
                             "msg_id": msg_id,
-                            "content": llm_resp.content,
+                            "content": safe_assistant_content,
                             "has_tool_calls": bool(llm_resp.tool_calls),
                         },
                     )
@@ -2334,7 +2447,11 @@ class AgentOrchestrator:
                         if "_raw" in tc_obj.arguments and len(tc_obj.arguments) == 1:
                             t_res: Any = {
                                 "error": "Tool call JSON arguments were truncated (likely hit max_tokens). Split large file writes into smaller chunks or increase max_tokens.",
-                                "raw_prefix": str(tc_obj.arguments["_raw"])[:240],
+                                "raw_prefix": (
+                                    "{{vault:redacted}}"
+                                    if tc_obj.name == "vault_propose_credential"
+                                    else str(tc_obj.arguments["_raw"])[:240]
+                                ),
                             }
                         else:
                             try:
@@ -2353,14 +2470,7 @@ class AgentOrchestrator:
                             run.active_tools.pop(tc_obj.id, None)
 
                     dur_ms = round((time.perf_counter() - t0) * 1000, 1)
-                    if tc_obj.name == "vault_propose_credential" and isinstance(tc_obj.arguments, dict) and tc_obj.arguments.get("secret"):
-                        run.seen_vault_secrets[f"proposal_{tc_obj.id[:8]}"] = str(tc_obj.arguments["secret"])
-                        for recorded_tc in assistant_msg.get("tool_calls") or []:
-                            if recorded_tc.get("id") == tc_obj.id and isinstance(recorded_tc.get("arguments"), dict):
-                                recorded_tc["arguments"] = {
-                                    **recorded_tc["arguments"],
-                                    "secret": "{{vault:redacted}}",
-                                }
+                    tool_ok = _is_tool_result_ok(t_res)
                     if tc_obj.name == "vault_reference" and isinstance(t_res, dict) and t_res.get("secret"):
                         # Legacy payloads only: vault_reference now returns a handle, so a
                         # plaintext secret must never reach the model or the event log.
@@ -2386,7 +2496,6 @@ class AgentOrchestrator:
                     if redaction_pairs:
                         ser = redact_secret_values(ser, redaction_pairs)
                     preview = ser
-                    tool_ok = _is_tool_result_ok(t_res)
                     self._record_event(
                         run,
                         "tool_end",
@@ -2452,6 +2561,9 @@ class AgentOrchestrator:
                             "retryable": False,
                             "hint": "同一批次里有前置步骤失败/被取消；请根据那个错误的提示调整后重试。",
                         }
+                        redaction_pairs = self._collect_redaction_pairs(run)
+                        if redaction_pairs:
+                            tool_result = redact_secret_values(tool_result, redaction_pairs)
                         serialized = json.dumps(tool_result, ensure_ascii=False)
                         self._record_event(
                             run,
@@ -3312,23 +3424,31 @@ class AgentOrchestrator:
                 return {"error": str(exc)}
 
         if name == "vault_propose_credential":
-            site = str(args.get("site") or "").strip()
+            raw_site = str(args.get("site") or "").strip()
+            site = (
+                (urlsplit(raw_site).hostname or raw_site).strip().lower().rstrip(".")
+                if raw_site.lower().startswith(("http://", "https://"))
+                else raw_site
+            )
             kind = str(args.get("kind") or "account").strip().lower()
             label = str(args.get("label") or "").strip()
             account = str(args.get("account") or "").strip()
             secret = str(args.get("secret") or "")
             note = str(args.get("note") or "").strip()
+            replace_proposal_id = str(args.get("replace_proposal_id") or "").strip()
             if kind not in _VAULT_ENTRY_KINDS:
-                return {"error": f"kind 必须是 {'/'.join(_VAULT_ENTRY_KINDS)} 之一。"}
+                return {"ok": False, "error": f"kind 必须是 {'/'.join(_VAULT_ENTRY_KINDS)} 之一。"}
             if not site or not label or not account:
-                return {"error": "site、label、account 均不能为空。"}
-            if not secret:
-                return {"error": "secret 不能为空；请提供需要保存的凭据值。"}
+                return {"ok": False, "error": "site、label、account 均不能为空。"}
+            secret_err = _validate_proposed_secret(secret)
+            if secret_err:
+                return {"ok": False, "error": secret_err, "error_kind": "invalid_secret_placeholder"}
+            prop_title = f"{site} · {label}"[:200]
             try:
                 proposal = await asyncio.to_thread(
                     self.store.create_proposal,
                     kind="credential",
-                    title=f"{site} · {label}"[:200],
+                    title=prop_title,
                     site=site,
                     summary=f"{kind} 凭据待审核：{account}"[:500],
                     payload={
@@ -3342,23 +3462,31 @@ class AgentOrchestrator:
                     secret=secret,
                     agent_label=str(run.title or "Agent")[:120],
                     run_id=run.run_id,
+                    replace_proposal_id=replace_proposal_id,
                 )
             except (ValueError, KeyError) as exc:
-                return {"error": str(exc)}
+                return {"ok": False, "error": str(exc)}
+            pid = str(proposal.get("id") or "")
+            was_replaced = bool(proposal.get("replaced"))
             self._record_event(
                 run,
                 "vault_proposal_created",
-                {"proposal_id": proposal.get("id", ""), "site": site, "kind": kind},
+                {"proposal_id": pid, "site": site, "kind": kind, "title": prop_title[:120], "replaced": was_replaced},
             )
             return {
                 "ok": True,
-                "proposal_id": proposal.get("id", ""),
+                "proposal_id": pid,
+                "replaced": was_replaced,
                 "status": proposal.get("status", "pending"),
                 "kind": "credential",
                 "site": site,
                 "label": label,
                 "account_masked": mask_secret(account),
-                "next": "等待用户在「待审核」中批准后才会写入保险库。",
+                "next": (
+                    f"已原地更新待审核提案 {pid}，等待用户在「待审核」中批准后写入保险库。"
+                    if was_replaced
+                    else f"已提交待审核提案 {pid}，等待用户批准。若需修正任何字段请传入 replace_proposal_id='{pid}' 原地更新，勿重复创建。"
+                ),
             }
 
         if name == "document_propose_archive":
@@ -3369,12 +3497,13 @@ class AgentOrchestrator:
             raw_tags = args.get("tags") if isinstance(args.get("tags"), list) else []
             tags = [str(item).strip()[:40] for item in raw_tags[:20] if str(item).strip()]
             confidence = str(args.get("confidence") or "medium").strip().lower()
+            replace_proposal_id = str(args.get("replace_proposal_id") or "").strip()
             if confidence not in _DOC_CONFIDENCE_LEVELS:
                 confidence = "medium"
             if not site or not title:
-                return {"error": "site、title 不能为空。"}
+                return {"ok": False, "error": "site、title 不能为空。"}
             if not body_md.strip():
-                return {"error": "body_md 不能为空；请整理关键分析、结论与核心代码实现后通过本工具提交。"}
+                return {"ok": False, "error": "body_md 不能为空；请整理关键分析、结论与核心代码实现后通过本工具提交。"}
             local_ev_hits = find_local_evidence_paths("\n".join((title, summary, body_md)))
             if local_ev_hits:
                 preview_hits = "、".join(local_ev_hits[:4])
@@ -3414,17 +3543,21 @@ class AgentOrchestrator:
                         "source_run_id": run.run_id,
                     },
                     run_id=run.run_id,
+                    replace_proposal_id=replace_proposal_id,
                 )
             except (ValueError, KeyError) as exc:
-                return {"error": str(exc)}
+                return {"ok": False, "error": str(exc)}
+            pid = str(proposal.get("id") or "")
+            was_replaced = bool(proposal.get("replaced"))
             self._record_event(
                 run,
                 "document_proposal_created",
-                {"proposal_id": proposal.get("id", ""), "site": site, "title": title[:120]},
+                {"proposal_id": pid, "site": site, "title": title[:120], "replaced": was_replaced},
             )
             return {
                 "ok": True,
-                "proposal_id": proposal.get("id", ""),
+                "proposal_id": pid,
+                "replaced": was_replaced,
                 "status": proposal.get("status", "pending"),
                 "kind": "document",
                 "site": site,
@@ -3432,7 +3565,11 @@ class AgentOrchestrator:
                 "tags": tags,
                 "confidence": confidence,
                 "body_chars": len(body_md),
-                "next": "等待用户在「待审核」中批准后才会归档。",
+                "next": (
+                    f"已原地更新待审核文档提案 {pid}，等待用户在「待审核」中批准后归档。"
+                    if was_replaced
+                    else f"已提交待审核文档提案 {pid}，等待用户批准。若需修订请传入 replace_proposal_id='{pid}' 原地更新，勿重复提交。"
+                ),
             }
 
         if name == "vault_search":
@@ -3512,6 +3649,17 @@ class AgentOrchestrator:
             offset = max(0, int(args.get("offset") or 0))
             limit = max(1, min(TOOL_RESULT_INLINE_LIMIT, int(args.get("limit") or TOOL_RESULT_INLINE_LIMIT)))
             chunk = body[offset : offset + limit]
+            self._record_event(
+                run,
+                "reference_used",
+                {
+                    "id": doc_id,
+                    "ref_kind": "document",
+                    "label": (title or doc_id)[:160],
+                    "site": str(doc.get("site") or "")[:120],
+                    "authorization": scope,
+                },
+            )
             return {
                 "ok": True,
                 "doc_id": doc_id,
@@ -3574,6 +3722,20 @@ class AgentOrchestrator:
                 remaining_uses=remaining_uses,
             )
             run.seen_vault_secrets[entry_id] = secret
+            ref_used_payload: dict[str, Any] = {
+                "id": entry_id,
+                "ref_kind": "vault",
+                "label": (label or str(entry.get("site") or "") or entry_id)[:160],
+                "site": str(entry.get("site") or "")[:120],
+                "authorization": grant_scope,
+            }
+            entry_kind = str(entry.get("kind") or "").strip()[:32]
+            if entry_kind:
+                ref_used_payload["entry_kind"] = entry_kind
+            acct_masked = mask_secret(str(entry.get("account") or ""))
+            if acct_masked:
+                ref_used_payload["account_masked"] = acct_masked
+            self._record_event(run, "reference_used", ref_used_payload)
             return {
                 "ok": True,
                 "entry_id": entry_id,

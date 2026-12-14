@@ -1,6 +1,6 @@
 import { tr } from "@/i18n";
 import { create } from "zustand";
-import type { Prompt, RunStatus, ToolCall, Turn, TurnStep } from "@/lib/types";
+import type { ChatReference, Prompt, RunStatus, ToolCall, Turn, TurnStep } from "@/lib/types";
 import { post } from "@/lib/api";
 import { toast } from "./toast";
 import { isToolResultFailure } from "@/chat/toolMeta";
@@ -103,18 +103,155 @@ const seen = new Map<string, number>();
 const terminalStatuses = new Set<RunStatus>(["completed", "validation_failed", "stopped", "error"]);
 
 function keyOf(runId: string, ev: any) {
-  return [runId, ev.kind, ev.ts ?? 0, ev.msg_id ?? "", ev.step ?? "", ev.request_id ?? "", ev.tool_call_id ?? ev.call_id, ev.proposal_id].join("|");
+  return [runId, ev.kind, ev.ts ?? 0, ev.msg_id ?? "", ev.step ?? "", ev.request_id ?? "", ev.tool_call_id ?? ev.call_id, ev.proposal_id, ev.id].join("|");
 }
 
 function nowTs() {
   return Date.now() / 1000;
 }
 
-// Older runs appended an `[操作员手动引用]` block to the user message; keep it out of the
-// visible bubble (the chips above the composer carry that context now).
+// Older runs appended an `[操作员手动引用]` block to the user message; strip it from the
+// visible prompt text while preserving the ids as structured reference chips.
 function stripOperatorNote(text: string) {
   const at = text.indexOf("\n\n[操作员手动引用]");
   return at >= 0 ? text.slice(0, at) : text;
+}
+
+function maskAccountDisplay(raw: string): string {
+  const s = raw.trim();
+  if (!s) return "";
+  if (s.includes("...") || s.includes("***")) return s;
+  if (s.length <= 8) return `${s.slice(0, 2)}***`;
+  return `${s.slice(0, 6)}...${s.slice(-4)}`;
+}
+
+function normalizeOneChatReference(raw: unknown): ChatReference | null {
+  if (!raw || typeof raw !== "object") return null;
+  const item = raw as Record<string, unknown>;
+  const id = typeof item.id === "string" ? item.id.trim() : "";
+  if (!id) return null;
+  const rawKind = (
+    typeof item.ref_kind === "string"
+      ? item.ref_kind
+      : typeof item.target_kind === "string"
+        ? item.target_kind
+        : typeof item.kind === "string" && item.kind !== "reference_used"
+          ? item.kind
+          : ""
+  ).trim().toLowerCase();
+  const kind: ChatReference["kind"] =
+    rawKind === "vault" || (!rawKind && /^(?:vault_|cred_)/.test(id)) ? "vault" : "document";
+  const label = (typeof item.label === "string" ? item.label.trim() : "") || id;
+  const site = typeof item.site === "string" ? item.site.trim() : "";
+  const entryKind = typeof item.entry_kind === "string"
+    ? item.entry_kind.trim()
+    : typeof item.entryKind === "string"
+      ? item.entryKind.trim()
+      : "";
+  const accountMasked = typeof item.account_masked === "string"
+    ? item.account_masked.trim()
+    : typeof item.accountMasked === "string"
+      ? item.accountMasked.trim()
+      : "";
+  const authorization = typeof item.authorization === "string" ? item.authorization.trim() : "";
+  return {
+    id,
+    kind,
+    label,
+    ...(site ? { site } : {}),
+    ...(entryKind ? { entryKind } : {}),
+    ...(accountMasked ? { accountMasked } : {}),
+    ...(authorization ? { authorization } : {}),
+  };
+}
+
+function normalizeChatReferences(raw: unknown): ChatReference[] {
+  if (!Array.isArray(raw)) return [];
+  return mergeChatReferences(undefined, raw.map(normalizeOneChatReference).filter((x): x is ChatReference => x !== null));
+}
+
+function parseOperatorReferences(text: string): ChatReference[] {
+  const at = text.indexOf("\n\n[操作员手动引用]");
+  if (at < 0) return [];
+  const block = text.slice(at);
+  const refs: ChatReference[] = [];
+  for (const line of block.split(/\r?\n/)) {
+    const match = /^\s*-\s*(document|vault)\s*:\s*([A-Za-z0-9_-]+)/i.exec(line);
+    if (!match) continue;
+    const kind = match[1].toLowerCase() === "vault" ? "vault" : "document";
+    const id = match[2].trim();
+    if (!id) continue;
+    refs.push({ id, kind, label: id });
+  }
+  return mergeChatReferences(undefined, refs);
+}
+
+function mergeChatReferences(existing: ChatReference[] | undefined, incoming: ChatReference[]): ChatReference[] {
+  if (!incoming.length) return existing ? existing.slice() : [];
+  const out: ChatReference[] = existing ? existing.map((item) => ({ ...item })) : [];
+  const indexByKey = new Map<string, number>();
+  out.forEach((item, idx) => indexByKey.set(`${item.kind}:${item.id}`, idx));
+  for (const item of incoming) {
+    const key = `${item.kind}:${item.id}`;
+    const idx = indexByKey.get(key);
+    if (idx === undefined) {
+      indexByKey.set(key, out.length);
+      out.push({ ...item });
+    } else {
+      const cur = out[idx];
+      out[idx] = {
+        ...cur,
+        label: cur.label && cur.label !== cur.id ? cur.label : (item.label || cur.label),
+        site: cur.site || item.site,
+        entryKind: cur.entryKind || item.entryKind,
+        accountMasked: cur.accountMasked || item.accountMasked,
+        authorization: cur.authorization || item.authorization,
+      };
+    }
+  }
+  return out;
+}
+
+function extractToolReference(toolName: string, rawResult: string): ChatReference | null {
+  if ((toolName !== "document_reference" && toolName !== "vault_reference") || !rawResult) return null;
+  try {
+    const parsed = JSON.parse(rawResult);
+    if (!parsed || typeof parsed !== "object" || parsed.ok !== true) return null;
+    if (toolName === "document_reference") {
+      const id = String(parsed.doc_id || "").trim();
+      if (!id) return null;
+      const site = String(parsed.site || "").trim();
+      const label = String(parsed.title || "").trim() || id;
+      const authorization = String(parsed.authorization || "").trim();
+      return {
+        id,
+        kind: "document",
+        label,
+        ...(site ? { site } : {}),
+        ...(authorization ? { authorization } : {}),
+      };
+    }
+    const id = String(parsed.entry_id || "").trim();
+    if (!id) return null;
+    const site = String(parsed.site || "").trim();
+    const label = String(parsed.label || "").trim() || site || id;
+    const entryKind = String(parsed.kind || "").trim();
+    const accountMasked = parsed.account_masked
+      ? String(parsed.account_masked).trim()
+      : maskAccountDisplay(String(parsed.account || ""));
+    const authorization = String(parsed.authorization || "").trim();
+    return {
+      id,
+      kind: "vault",
+      label,
+      ...(site ? { site } : {}),
+      ...(entryKind ? { entryKind } : {}),
+      ...(accountMasked ? { accountMasked } : {}),
+      ...(authorization ? { authorization } : {}),
+    };
+  } catch {
+    return null;
+  }
 }
 
 function lastAssistant(turns: Turn[]) {
@@ -329,12 +466,38 @@ export const useEvents = create<EventsState>((set, get) => ({
     }>();
     const reasoningMetaByMsgId = new Map<string, { durationMs: number; ts: number; text: string; step?: number }>();
     const userEventTs: number[] = [];
+    const userEventRefs: ChatReference[][] = [];
+    const roundUsedRefs: ChatReference[][] = [];
+    let orphanUsedRefs: ChatReference[] = [];
+    let pendingPickedRefs: ChatReference[] = [];
     for (const ev of list) {
       if (!ev || typeof ev !== "object" || !ev.kind) continue;
       seen.set(keyOf(runId, ev), Date.now());
+      if (ev.kind === "reference_picked") {
+        pendingPickedRefs = mergeChatReferences(pendingPickedRefs, normalizeChatReferences(ev.targets));
+      }
+      if (ev.kind === "reference_used") {
+        const usedRef = normalizeOneChatReference(ev);
+        if (usedRef) {
+          if (roundUsedRefs.length > 0) {
+            const rIdx = roundUsedRefs.length - 1;
+            roundUsedRefs[rIdx] = mergeChatReferences(roundUsedRefs[rIdx], [usedRef]);
+          } else {
+            orphanUsedRefs = mergeChatReferences(orphanUsedRefs, [usedRef]);
+          }
+        }
+      }
       if (ev.kind === "user_message") {
         const ts = Number(ev.ts) || 0;
+        const rawUserText = String(ev.content ?? ev.text ?? "");
+        const evRefs = mergeChatReferences(
+          mergeChatReferences(pendingPickedRefs, normalizeChatReferences(ev.references)),
+          parseOperatorReferences(rawUserText),
+        );
+        pendingPickedRefs = [];
         userEventTs.push(ts);
+        userEventRefs.push(evRefs);
+        roundUsedRefs.push([]);
         const prev = eventRounds[eventRounds.length - 1];
         if (prev && !terminalStatuses.has(prev.status)) {
           prev.status = "completed";
@@ -342,7 +505,7 @@ export const useEvents = create<EventsState>((set, get) => ({
         }
         eventRounds.push({
           index: eventRounds.length + 1,
-          goal: stripOperatorNote(String(ev.content ?? ev.text ?? "")),
+          goal: stripOperatorNote(rawUserText),
           startedAt: ts,
           endedAt: 0,
           status: "running",
@@ -474,8 +637,13 @@ export const useEvents = create<EventsState>((set, get) => ({
     for (const message of history) {
       const role = message?.role;
       if (role === "user") {
-        const text = stripOperatorNote(String(message?.content ?? ""));
+        const rawContent = String(message?.content ?? "");
+        const text = stripOperatorNote(rawContent);
         if (!text.trim() || /^\[(?:熔断|恢复信息|系统|内部|提示)/.test(text)) continue;
+        const userRefs = mergeChatReferences(
+          normalizeChatReferences(message?.references),
+          parseOperatorReferences(rawContent),
+        );
         turns.push({
           id: `u_${turns.length}`,
           role: "user",
@@ -483,6 +651,7 @@ export const useEvents = create<EventsState>((set, get) => ({
           reasoning: "",
           tools: [],
           steps: [],
+          ...(userRefs.length ? { references: userRefs } : {}),
           ts: Number(message?.ts ?? 0),
         });
       } else if (role === "assistant") {
@@ -511,6 +680,10 @@ export const useEvents = create<EventsState>((set, get) => ({
           const evMeta = toolEventsById.get(callId);
           const msgRes = toolResultById.get(callId);
           const rawResult = evMeta?.result || msgRes?.content || "";
+          const usedRef = extractToolReference(name, msgRes?.content || rawResult);
+          if (usedRef) {
+            assistant.references = mergeChatReferences(assistant.references, [usedRef]);
+          }
           const callStatus: ToolCall["status"] = evMeta
             ? evMeta.status
             : msgRes
@@ -564,6 +737,10 @@ export const useEvents = create<EventsState>((set, get) => ({
       const trailingEvents = list.slice(tailStart);
       for (const ev of trailingEvents) {
         if (!ev || typeof ev !== "object") continue;
+        if (ev.kind === "reference_used") {
+          const usedRef = normalizeOneChatReference(ev);
+          if (usedRef) assistant.references = mergeChatReferences(assistant.references, [usedRef]);
+        }
         if (ev.kind === "tool_start") {
           const callId = String(ev.tool_call_id ?? ev.call_id ?? ev.id ?? "");
           if (!callId || seenCallIds.has(callId)) continue;
@@ -614,11 +791,56 @@ export const useEvents = create<EventsState>((set, get) => ({
       currentAssistant(turns, handoff?.at ?? 0).hitl = handoff ?? { reason: tr("需要人工确认"), note: "", at: 0 };
     }
     const userTurns = turns.filter((turn) => turn.role === "user");
+    const roundAssistants: (Turn | null)[] = [];
+    let assistCursor = -1;
+    for (const turn of turns) {
+      if (turn.role === "user") {
+        assistCursor += 1;
+        roundAssistants[assistCursor] = null;
+      } else if (assistCursor >= 0) {
+        roundAssistants[assistCursor] = turn;
+      }
+    }
     const tsOffset = userTurns.length - userEventTs.length;
     for (let j = 0; j < userEventTs.length; j += 1) {
       const targetIdx = tsOffset + j;
-      if (targetIdx >= 0 && targetIdx < userTurns.length && !userTurns[targetIdx].ts && userEventTs[j] > 0) {
-        userTurns[targetIdx].ts = userEventTs[j];
+      if (targetIdx >= 0 && targetIdx < userTurns.length) {
+        if (!userTurns[targetIdx].ts && userEventTs[j] > 0) {
+          userTurns[targetIdx].ts = userEventTs[j];
+        }
+        if (userEventRefs[j]?.length) {
+          userTurns[targetIdx].references = mergeChatReferences(userTurns[targetIdx].references, userEventRefs[j]);
+        }
+        if (roundUsedRefs[j]?.length) {
+          const targetAssistant = roundAssistants[targetIdx];
+          if (targetAssistant) {
+            targetAssistant.references = mergeChatReferences(targetAssistant.references, roundUsedRefs[j]);
+          } else if (targetIdx === userTurns.length - 1) {
+            const created = currentAssistant(turns, 0);
+            created.references = mergeChatReferences(created.references, roundUsedRefs[j]);
+            roundAssistants[targetIdx] = created;
+          }
+        }
+      }
+    }
+    if (orphanUsedRefs.length > 0) {
+      if (roundAssistants.length > 0) {
+        const orphanIdx = roundUsedRefs.length > 0 ? Math.max(0, tsOffset - 1) : roundAssistants.length - 1;
+        const dstAssistant = roundAssistants[orphanIdx];
+        if (dstAssistant) {
+          dstAssistant.references = mergeChatReferences(dstAssistant.references, orphanUsedRefs);
+        }
+      } else {
+        const dstAssistant = lastAssistant(turns);
+        if (dstAssistant) {
+          dstAssistant.references = mergeChatReferences(dstAssistant.references, orphanUsedRefs);
+        }
+      }
+    } else if (userTurns.length === 0 && roundUsedRefs.length > 0) {
+      const dstAssistant = lastAssistant(turns);
+      if (dstAssistant) {
+        const allUsed = roundUsedRefs.reduce<ChatReference[]>((acc, refs) => mergeChatReferences(acc, refs), []);
+        if (allUsed.length) dstAssistant.references = mergeChatReferences(dstAssistant.references, allUsed);
       }
     }
     const totalHistoryTools = turns.reduce((sum, turn) => sum + turn.tools.length, 0);
@@ -753,7 +975,12 @@ export const useEvents = create<EventsState>((set, get) => ({
         startedAt = Number(ev.ts) || nowTs();
         activity = "thinking";
         checkpoint = null;
-        const cleanText = stripOperatorNote(String(ev.content ?? ev.text ?? ""));
+        const rawUserText = String(ev.content ?? ev.text ?? "");
+        const cleanText = stripOperatorNote(rawUserText);
+        const userRefs = mergeChatReferences(
+          normalizeChatReferences(ev.references),
+          parseOperatorReferences(rawUserText),
+        );
         const prevRound = planRounds[planRounds.length - 1];
         if (prevRound && !terminalStatuses.has(prevRound.status)) {
           prevRound.status = "completed";
@@ -775,6 +1002,7 @@ export const useEvents = create<EventsState>((set, get) => ({
           reasoning: "",
           tools: [],
           steps: [],
+          ...(userRefs.length ? { references: userRefs } : {}),
           ts: startedAt,
         });
         break;
@@ -930,7 +1158,19 @@ export const useEvents = create<EventsState>((set, get) => ({
           ];
         }
         t.steps = steps;
+        if (nextStatus === "ok") {
+          const usedRef = extractToolReference(String(ev.tool ?? ev.name ?? ""), rawResult);
+          if (usedRef) t.references = mergeChatReferences(t.references, [usedRef]);
+        }
         syncTurnDerived(t);
+        break;
+      }
+      case "reference_used": {
+        const usedRef = normalizeOneChatReference(ev);
+        if (usedRef) {
+          const t = pushAssistant();
+          t.references = mergeChatReferences(t.references, [usedRef]);
+        }
         break;
       }
       case "waiting_for_human": {
@@ -1004,14 +1244,29 @@ export const useEvents = create<EventsState>((set, get) => ({
       case "vault_proposal_created":
       case "document_proposal_created": {
         const proposalId = String(ev.proposal_id ?? "");
-        if (proposalId && !turns.some((turn) => turn.proposals?.some((item) => item.proposalId === proposalId))) {
+        if (!proposalId) break;
+        const nextTitle = String(ev.title ?? ev.site ?? "");
+        const nextSite = String(ev.site ?? "");
+        let updatedExisting = false;
+        for (const turn of turns) {
+          if (!turn.proposals?.length) continue;
+          const idx = turn.proposals.findIndex((item) => item.proposalId === proposalId);
+          if (idx >= 0) {
+            turn.proposals = turn.proposals.map((item, i) =>
+              i === idx ? { ...item, title: nextTitle || item.title, site: nextSite || item.site } : item
+            );
+            updatedExisting = true;
+            break;
+          }
+        }
+        if (!updatedExisting) {
           pending += 1;
           const turn = currentAssistant(turns, Number(ev.ts) || nowTs());
           turn.proposals = [...(turn.proposals ?? []), {
             kind: kind === "vault_proposal_created" ? "credential" : "document",
             proposalId,
-            title: String(ev.title ?? ev.site ?? ""),
-            site: String(ev.site ?? ""),
+            title: nextTitle,
+            site: nextSite,
           }];
         }
         break;

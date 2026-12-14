@@ -108,7 +108,7 @@ def redact_secret_values(value: Any, secret_pairs: list[tuple[str, str]]) -> Any
             for k, v in node.items():
                 if is_proposal_call and k == "arguments" and isinstance(v, dict):
                     out[k] = {
-                        ak: ("{{vault:redacted}}" if ak == "secret" and av else _walk(av))
+                        ak: ("{{vault:redacted}}" if ak in ("secret", "_raw") and av else _walk(av))
                         for ak, av in v.items()
                     }
                 elif is_proposal_call and k == "function" and isinstance(v, dict):
@@ -116,13 +116,17 @@ def redact_secret_values(value: Any, secret_pairs: list[tuple[str, str]]) -> Any
                     if isinstance(fn.get("arguments"), str):
                         try:
                             parsed = json.loads(fn["arguments"])
-                            if isinstance(parsed, dict) and parsed.get("secret"):
-                                parsed["secret"] = "{{vault:redacted}}"
+                            if isinstance(parsed, dict) and (parsed.get("secret") or parsed.get("_raw")):
+                                if parsed.get("secret"):
+                                    parsed["secret"] = "{{vault:redacted}}"
+                                if parsed.get("_raw"):
+                                    parsed["_raw"] = "{{vault:redacted}}"
                                 fn["arguments"] = json.dumps(_walk(parsed), ensure_ascii=False)
                             else:
                                 fn["arguments"] = _scrub_str(fn["arguments"])
                         except Exception:
-                            fn["arguments"] = _scrub_str(fn["arguments"])
+                            raw_fn_args = fn["arguments"]
+                            fn["arguments"] = "{{vault:redacted}}" if "secret" in raw_fn_args.lower() else _scrub_str(raw_fn_args)
                     out[k] = fn
                 else:
                     out[k] = _walk(v)
@@ -2716,6 +2720,75 @@ class HostStateStore:
             d["secret_masked"] = ""
         return d
 
+    def _find_matching_pending_proposal(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        run_id: str,
+        kind: str,
+        title: str,
+        site: str,
+        summary: str,
+        payload_json: str,
+        secret: str = "",
+        content_hash: str = "",
+    ) -> dict[str, str] | None:
+        """Find an exact-duplicate pending proposal from the same run.
+
+        Automatic deduplication only collapses identical submissions (both documents and
+        credentials). Modifying or replacing an existing pending proposal requires passing
+        `replace_proposal_id` explicitly so distinct keys on the same account never overwrite
+        each other.
+        """
+        if not run_id:
+            return None
+        rows = conn.execute(
+            """
+            SELECT id, title, site, summary, payload_json, secret_enc, content_hash
+            FROM approval_proposals
+            WHERE run_id = ? AND kind = ? AND status = 'pending'
+            ORDER BY updated_at DESC, created_at DESC
+            """,
+            (run_id, kind),
+        ).fetchall()
+        if not rows:
+            return None
+
+        if kind == "document":
+            if not content_hash:
+                return None
+            for row in rows:
+                if str(row["content_hash"] or "") == content_hash:
+                    return {
+                        "id": str(row["id"]),
+                        "secret_enc": str(row["secret_enc"] or ""),
+                        "content_hash": str(row["content_hash"] or ""),
+                    }
+            return None
+
+        if kind == "credential":
+            clean_secret = (secret or "").strip()
+            for row in rows:
+                if (
+                    str(row["title"] or "") != title
+                    or str(row["site"] or "") != site
+                    or str(row["summary"] or "") != summary
+                    or str(row["payload_json"] or "") != payload_json
+                ):
+                    continue
+                old_enc = str(row["secret_enc"] or "")
+                try:
+                    old_secret = self.decrypt_secret(old_enc) if old_enc else ""
+                except ValueError:
+                    continue
+                if hmac.compare_digest(old_secret, clean_secret):
+                    return {
+                        "id": str(row["id"]),
+                        "secret_enc": old_enc,
+                        "content_hash": str(row["content_hash"] or ""),
+                    }
+        return None
+
     def create_proposal(
         self,
         *,
@@ -2727,6 +2800,8 @@ class HostStateStore:
         secret: str = "",
         agent_label: str = "Agent",
         run_id: str = "",
+        replace_proposal_id: str = "",
+        dedupe_pending: bool = True,
     ) -> dict[str, Any]:
         kind_val = (kind or "").strip()
         title_val = (title or "").strip()
@@ -2737,6 +2812,8 @@ class HostStateStore:
         clean_payload = dict(payload) if isinstance(payload, dict) else {}
         site_val = (site or "").strip()
         summary_val = (summary or "").strip()
+        run_id_val = (run_id or "").strip()
+        replace_id = (replace_proposal_id or "").strip()
         if kind_val == "document":
             if not summary_val and "summary" in clean_payload:
                 summary_val = str(clean_payload.get("summary") or "").strip()
@@ -2755,42 +2832,121 @@ class HostStateStore:
             if "evidence" in clean_payload and not isinstance(clean_payload.get("evidence"), list):
                 clean_payload["evidence"] = []
         payload_json = json.dumps(clean_payload, ensure_ascii=False, sort_keys=True)
-        secret_enc = self.encrypt_secret((secret or "").strip())
-        proposal_id = f"prop_{uuid.uuid4().hex[:12]}"
+        clean_secret = (secret or "").strip()
+        secret_enc = self.encrypt_secret(clean_secret)
+        content_hash = self._proposal_hash(
+            kind_val,
+            payload_json,
+            secret_enc,
+            title=title_val,
+            site=site_val,
+            summary=summary_val,
+        )
+        agent_label_val = (agent_label or "").strip() or "Agent"
         now = time.time()
-        with self._lock, self._connect() as conn:
-            conn.execute(
-                """
-                INSERT INTO approval_proposals (
-                    id, kind, title, site, summary, agent_label, run_id, payload_json, secret_enc,
-                    content_hash, status, target_id, review_note, created_at, updated_at, reviewed_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', '', '', ?, ?, NULL)
-                """,
-                (
-                    proposal_id,
-                    kind_val,
-                    title_val,
-                    site_val,
-                    summary_val,
-                    (agent_label or "").strip() or "Agent",
-                    (run_id or "").strip(),
-                    payload_json,
-                    secret_enc,
-                    self._proposal_hash(
-                        kind_val,
+        replaced = False
+        with self._lock, self._connect(immediate=True) as conn:
+            target_id = ""
+            if replace_id:
+                existing = conn.execute(
+                    "SELECT id, kind, status, run_id FROM approval_proposals WHERE id = ?",
+                    (replace_id,),
+                ).fetchone()
+                if not existing:
+                    raise KeyError(f"待替换提案不存在: {replace_id}")
+                if str(existing["status"]) != "pending":
+                    raise ValueError("该提案已处理，无法覆盖替换")
+                if str(existing["kind"]) != kind_val:
+                    raise ValueError("提案类型不匹配，无法覆盖替换")
+                existing_run = str(existing["run_id"] or "").strip()
+                if run_id_val and existing_run and existing_run != run_id_val:
+                    raise ValueError("只能覆盖当前会话提交的待审核提案")
+                target_id = str(existing["id"])
+            elif dedupe_pending and run_id_val:
+                matched = self._find_matching_pending_proposal(
+                    conn,
+                    run_id=run_id_val,
+                    kind=kind_val,
+                    title=title_val,
+                    site=site_val,
+                    summary=summary_val,
+                    payload_json=payload_json,
+                    secret=clean_secret,
+                    content_hash=content_hash,
+                )
+                if matched:
+                    target_id = matched["id"]
+                    # Preserve existing ciphertext & content_hash on exact-duplicate dedupe so
+                    # an open approval pane does not receive a spurious hash mismatch.
+                    secret_enc = matched["secret_enc"]
+                    content_hash = matched["content_hash"]
+
+            if target_id:
+                cur = conn.execute(
+                    """
+                    UPDATE approval_proposals
+                    SET title = ?, site = ?, summary = ?, agent_label = ?, payload_json = ?,
+                        secret_enc = ?, content_hash = ?, updated_at = ?
+                    WHERE id = ? AND status = 'pending'
+                    """,
+                    (
+                        title_val,
+                        site_val,
+                        summary_val,
+                        agent_label_val,
                         payload_json,
                         secret_enc,
-                        title=title_val,
-                        site=site_val,
-                        summary=summary_val,
+                        content_hash,
+                        now,
+                        target_id,
                     ),
-                    now,
-                    now,
-                ),
-            )
-        self.log_audit("approval", "create", {"proposal_id": proposal_id, "kind": kind_val})
+                )
+                if cur.rowcount != 1:
+                    raise ValueError("待替换提案已处理或变更，请重新检查")
+                proposal_id = target_id
+                replaced = True
+                self._insert_audit_in_conn(
+                    conn,
+                    "approval",
+                    "replace",
+                    {"proposal_id": proposal_id, "kind": kind_val, "explicit": bool(replace_id)},
+                    ts=now,
+                )
+            else:
+                proposal_id = f"prop_{uuid.uuid4().hex[:12]}"
+                conn.execute(
+                    """
+                    INSERT INTO approval_proposals (
+                        id, kind, title, site, summary, agent_label, run_id, payload_json, secret_enc,
+                        content_hash, status, target_id, review_note, created_at, updated_at, reviewed_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', '', '', ?, ?, NULL)
+                    """,
+                    (
+                        proposal_id,
+                        kind_val,
+                        title_val,
+                        site_val,
+                        summary_val,
+                        agent_label_val,
+                        run_id_val,
+                        payload_json,
+                        secret_enc,
+                        content_hash,
+                        now,
+                        now,
+                    ),
+                )
+                self._insert_audit_in_conn(
+                    conn,
+                    "approval",
+                    "create",
+                    {"proposal_id": proposal_id, "kind": kind_val},
+                    ts=now,
+                )
         created = self.get_proposal(proposal_id)
         assert created is not None
+        if replaced:
+            created["replaced"] = True
         return created
 
     def list_proposals(self, status: str = "pending") -> list[dict[str, Any]]:
@@ -2810,7 +2966,7 @@ class HostStateStore:
                        content_hash, status, target_id, review_note, created_at, updated_at, reviewed_at
                 FROM approval_proposals
                 {where_sql}
-                ORDER BY created_at DESC
+                ORDER BY updated_at DESC, created_at DESC
                 """,
                 tuple(params),
             ).fetchall()

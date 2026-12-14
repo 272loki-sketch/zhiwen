@@ -7,6 +7,7 @@ import { DocMarkdown } from "./DocMarkdown";
 import type { DocEntry } from "@/lib/types";
 import { fmtDay } from "@/lib/format";
 import { toast } from "@/stores/toast";
+import { useUi } from "@/stores/ui";
 import { Button, EmptyState, IconButton, Input, Pill, Textarea } from "@/components/ui/primitives";
 import { Dialog, useConfirm } from "@/components/ui/Dialog";
 import { siteInitial } from "@/vault/vaultMeta";
@@ -59,7 +60,41 @@ export function DocsView() {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const pendingSelectRef = useRef("");
   const reqSeq = useRef(0);
+  const focusSeqRef = useRef(0);
   const { confirm, confirmNode } = useConfirm();
+  const focusedDocId = useUi((s) => s.focusedDocId);
+
+  useEffect(() => {
+    if (!focusedDocId) return;
+    const targetId = focusedDocId;
+    useUi.getState().clearFocusedDoc();
+    const seq = ++focusSeqRef.current;
+    pendingSelectRef.current = targetId;
+    setSiteFilter("");
+    setQuery("");
+    get<{ document?: DocEntry }>(`/api/documents/${encodeURIComponent(targetId)}`)
+      .then((data) => {
+        if (seq !== focusSeqRef.current) return;
+        const doc = data?.document;
+        if (!doc) {
+          pendingSelectRef.current = "";
+          toast(tr("该文档不存在或已被删除"), true);
+          return;
+        }
+        pendingSelectRef.current = doc.id;
+        setSelectedId(doc.id);
+        setDetail(doc);
+      })
+      .catch((err) => {
+        if (seq !== focusSeqRef.current) return;
+        pendingSelectRef.current = "";
+        if (err instanceof ApiError && err.status === 404) {
+          toast(tr("该文档不存在或已被删除"), true);
+        } else {
+          toast(err instanceof ApiError ? err.detail : tr("文档读取失败"), true);
+        }
+      });
+  }, [focusedDocId]);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -106,7 +141,12 @@ export function DocsView() {
         if (seq === reqSeq.current) setDetail(data?.document ?? null);
       })
       .catch((err) => {
-        if (seq === reqSeq.current) toast(err instanceof ApiError ? err.detail : tr("文档读取失败"), true);
+        if (seq !== reqSeq.current) return;
+        if (err instanceof ApiError && err.status === 404) {
+          toast(tr("该文档不存在或已被删除"), true);
+        } else {
+          toast(err instanceof ApiError ? err.detail : tr("文档读取失败"), true);
+        }
       })
       .finally(() => {
         if (seq === reqSeq.current) setDetailLoading(false);
