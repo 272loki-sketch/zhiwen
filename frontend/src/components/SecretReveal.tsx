@@ -1,6 +1,6 @@
 import { tr } from "@/i18n";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Eye, EyeOff } from "lucide-react";
+import { Check, Copy, Eye, EyeOff } from "lucide-react";
 import { IconButton } from "@/components/ui/primitives";
 
 const HOLD_MS = 8000;
@@ -69,6 +69,9 @@ export function SecretCell({
   mask = "••••••••",
   onReveal,
   onHide,
+  onCopy,
+  copied = false,
+  copying = false,
   secondsLeft,
   label,
 }: {
@@ -76,14 +79,17 @@ export function SecretCell({
   mask?: string;
   onReveal: () => void;
   onHide: () => void;
+  onCopy?: () => void;
+  copied?: boolean;
+  copying?: boolean;
   secondsLeft?: number;
   label: string;
 }) {
   const visible = typeof value === "string";
   return (
-    <span className="inline-flex min-w-0 items-center gap-1">
+    <span className="inline-flex min-w-0 items-center gap-0.5">
       <code
-        className="max-w-[104px] truncate font-mono text-[11px] tracking-[.1em] text-tx3"
+        className="max-w-[92px] truncate font-mono text-[11px] tracking-[.1em] text-tx3"
         title={visible ? tr("正在显示明文") : tr("已隐藏")}
       >
         {visible ? value : mask}
@@ -95,6 +101,16 @@ export function SecretCell({
       >
         {visible ? <EyeOff size={14} strokeWidth={1.7} /> : <Eye size={14} strokeWidth={1.7} />}
       </IconButton>
+      {onCopy && (
+        <IconButton
+          label={copied ? tr("已复制") : tr("直接复制{0}（不显示明文）", label)}
+          onClick={onCopy}
+          disabled={copying}
+          className={copied ? "text-teal" : undefined}
+        >
+          {copied ? <Check size={13} strokeWidth={1.9} /> : <Copy size={13} strokeWidth={1.7} />}
+        </IconButton>
+      )}
       {visible && typeof secondsLeft === "number" && (
         <span className="font-mono text-[9.5px] text-amber">{secondsLeft}s</span>
       )}

@@ -1,13 +1,16 @@
 import { tr } from "@/i18n";
+import { getLocale } from "@/i18n/locale";
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { AlertTriangle, Check, RefreshCw, ShieldCheck, X } from "lucide-react";
+import { AlertTriangle, Check, Code2, FileText, Maximize2, RefreshCw, ShieldCheck, X } from "lucide-react";
 import { ApiError, get, listOf, patch, post } from "@/lib/api";
 import type { Prompt } from "@/lib/types";
 import { fmtRelative } from "@/lib/format";
 import { toast } from "@/stores/toast";
-import { Button, EmptyState, IconButton, Input, Pill } from "@/components/ui/primitives";
+import { Button, EmptyState, IconButton, Input, Pill, Textarea } from "@/components/ui/primitives";
 import { Dialog } from "@/components/ui/Dialog";
 import { SecretCell, useSecretReveal } from "@/components/SecretReveal";
+import { DocMarkdown } from "@/docs/DocMarkdown";
+import { cn } from "@/components/ui/cn";
 
 interface ProposalRow {
   id: string;
@@ -26,6 +29,55 @@ interface ProposalRow {
 }
 
 const KIND_LABEL: Record<string, string> = { get credential() { return tr("凭据"); }, get document() { return tr("文档"); } };
+const CONFIDENCE_LABEL: Record<string, string> = {
+  get low() { return tr("低"); },
+  get medium() { return tr("中"); },
+  get high() { return tr("高"); },
+};
+const CONFIDENCE_TONE: Record<string, "idle" | "ok" | "warn"> = { low: "idle", medium: "warn", high: "ok" };
+
+function parseTagsInput(raw: string | undefined): string[] {
+  if (typeof raw !== "string") return [];
+  const trimmed = raw.trim();
+  if (!trimmed) return [];
+  let parts: string[];
+  if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      parts = Array.isArray(parsed) ? parsed.map((v) => String(v)) : [trimmed];
+    } catch {
+      parts = trimmed.split(/[,，、;；]+/);
+    }
+  } else {
+    parts = trimmed.split(/[,，、;；]+/);
+  }
+  const clean: string[] = [];
+  const seen = new Set<string>();
+  for (const item of parts) {
+    for (const seg of item.split(/[,，、;；]+/)) {
+      const tag = seg
+        .trim()
+        .replace(/^#+/, "")
+        .replace(/^[`"' ]+|[`"' ]+$/g, "");
+      if (tag && !seen.has(tag.toLowerCase())) {
+        seen.add(tag.toLowerCase());
+        clean.push(tag);
+      }
+    }
+  }
+  return clean;
+}
+
+function buildPayloadDraft(payload: Record<string, any> | undefined): Record<string, string> {
+  const draft: Record<string, string> = {};
+  Object.entries(payload ?? {}).forEach(([k, v]) => {
+    if (v === null || v === undefined) draft[k] = "";
+    else if (k === "tags" && Array.isArray(v)) draft[k] = v.map((item) => String(item).trim()).filter(Boolean).join(", ");
+    else if (typeof v === "object") draft[k] = JSON.stringify(v);
+    else draft[k] = String(v);
+  });
+  return draft;
+}
 
 function parseProposal(p: Prompt | ProposalRow): ProposalRow {
   const raw = p as unknown as Record<string, any>;
@@ -46,17 +98,119 @@ function parseProposal(p: Prompt | ProposalRow): ProposalRow {
   };
 }
 
+interface ProposalDraftSession {
+  /** Field snapshot when editing began (three-way merge base). */
+  base: Record<string, string>;
+  /** Only fields explicitly edited by this window. */
+  edits: Record<string, string>;
+  /** Explicit operator choice for same-field conflicts (`"server"` or `"local"`). */
+  resolutions: Record<string, "server" | "local">;
+}
+
+interface MergedDraftState {
+  effective: Record<string, string>;
+  isDirty: boolean;
+  autoMergedFields: Array<{ key: string; baseVal: string; serverVal: string }>;
+  conflictFields: Array<{
+    key: string;
+    baseVal: string;
+    serverVal: string;
+    localVal: string;
+    resolution?: "server" | "local";
+  }>;
+  unresolvedConflicts: Array<{
+    key: string;
+    baseVal: string;
+    serverVal: string;
+    localVal: string;
+  }>;
+  localDiffFields: Array<{ key: string; serverVal: string; draftVal: string }>;
+}
+
+function computeThreeWayDraft(
+  session: ProposalDraftSession | undefined,
+  savedDraft: Record<string, string>
+): MergedDraftState {
+  if (!session) {
+    return {
+      effective: savedDraft,
+      isDirty: false,
+      autoMergedFields: [],
+      conflictFields: [],
+      unresolvedConflicts: [],
+      localDiffFields: [],
+    };
+  }
+  const keys = new Set([
+    ...Object.keys(savedDraft),
+    ...Object.keys(session.base),
+    ...Object.keys(session.edits),
+  ]);
+  const effective: Record<string, string> = {};
+  const autoMergedFields: MergedDraftState["autoMergedFields"] = [];
+  const conflictFields: MergedDraftState["conflictFields"] = [];
+  const unresolvedConflicts: MergedDraftState["unresolvedConflicts"] = [];
+  const localDiffFields: MergedDraftState["localDiffFields"] = [];
+
+  for (const key of keys) {
+    const baseVal = session.base[key] ?? "";
+    const serverVal = savedDraft[key] ?? "";
+    const hasLocalEdit = Object.prototype.hasOwnProperty.call(session.edits, key) && session.edits[key] !== baseVal;
+    const localVal = hasLocalEdit ? session.edits[key] : baseVal;
+    const hasServerChange = serverVal !== baseVal;
+
+    if (!hasLocalEdit && !hasServerChange) {
+      effective[key] = serverVal;
+    } else if (!hasLocalEdit && hasServerChange) {
+      // Another window updated this untouched field -> auto-merge server value, never overwrite it.
+      effective[key] = serverVal;
+      autoMergedFields.push({ key, baseVal, serverVal });
+    } else if (hasLocalEdit && !hasServerChange) {
+      effective[key] = localVal;
+    } else if (localVal === serverVal) {
+      effective[key] = serverVal;
+    } else {
+      // Same field changed differently on both server and local -> require explicit operator resolution.
+      const resolution = session.resolutions[key];
+      conflictFields.push({ key, baseVal, serverVal, localVal, resolution });
+      if (!resolution) {
+        unresolvedConflicts.push({ key, baseVal, serverVal, localVal });
+      }
+      effective[key] = resolution === "server" ? serverVal : localVal;
+    }
+
+    if (effective[key] !== serverVal) {
+      localDiffFields.push({ key, serverVal, draftVal: effective[key] });
+    }
+  }
+
+  return {
+    effective,
+    isDirty: localDiffFields.length > 0 || unresolvedConflicts.length > 0,
+    autoMergedFields,
+    conflictFields,
+    unresolvedConflicts,
+    localDiffFields,
+  };
+}
+
 export function ReviewView() {
   const [items, setItems] = useState<ProposalRow[]>([]);
   const [selectedId, setSelectedId] = useState("");
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
-  const [conflict, setConflict] = useState("");
+  const [conflictById, setConflictById] = useState<Record<string, string>>({});
   const [note, setNote] = useState("");
   const [busy, setBusy] = useState(false);
   const [askingSecret, setAskingSecret] = useState(false);
-  const [payloadDraft, setPayloadDraft] = useState<Record<string, string>>({});
-  const [editing, setEditing] = useState(false);
+  // Three-way draft session per proposal ID: tracks merge base, only locally edited fields,
+  // and explicit same-field conflict resolutions so refreshing after a 409 conflict auto-merges
+  // non-overlapping edits from other windows without clobbering them.
+  const [draftsById, setDraftsById] = useState<Record<string, ProposalDraftSession>>({});
+  const [editingById, setEditingById] = useState<Record<string, boolean>>({});
+  const [showDiffById, setShowDiffById] = useState<Record<string, boolean>>({});
+  const [docTab, setDocTab] = useState<"preview" | "fields">("preview");
+  const [previewModalOpen, setPreviewModalOpen] = useState(false);
   const secret = useSecretReveal();
 
   const load = useCallback(async () => {
@@ -65,8 +219,21 @@ export function ReviewView() {
     try {
       const data = await get<{ proposals?: Prompt[] }>("/api/proposals?status=pending");
       const list = listOf<Prompt>(data, ["proposals", "items"]).map(parseProposal);
+      const validIds = new Set(list.map((p) => p.id));
       setItems(list);
-      setSelectedId((cur) => (cur && list.some((p) => p.id === cur) ? cur : list[0]?.id ?? ""));
+      setSelectedId((cur) => (cur && validIds.has(cur) ? cur : list[0]?.id ?? ""));
+      // Drop cached state only for proposals that are no longer pending; preserve drafts for active ones.
+      const prune = <T,>(prev: Record<string, T>) => {
+        const next: Record<string, T> = {};
+        for (const [id, val] of Object.entries(prev)) {
+          if (validIds.has(id)) next[id] = val;
+        }
+        return next;
+      };
+      setDraftsById(prune);
+      setEditingById(prune);
+      setConflictById(prune);
+      setShowDiffById(prune);
     } catch (err) {
       setError(err instanceof ApiError ? err.detail : tr("提案列表读取失败"));
     } finally {
@@ -79,24 +246,133 @@ export function ReviewView() {
   }, [load]);
 
   const selected = useMemo(() => items.find((p) => p.id === selectedId) ?? null, [items, selectedId]);
+  const savedDraft = useMemo(() => buildPayloadDraft(selected?.payload), [selected]);
+  const merged = useMemo(
+    () => computeThreeWayDraft(selected ? draftsById[selected.id] : undefined, savedDraft),
+    [selected, draftsById, savedDraft]
+  );
+  const payloadDraft = merged.effective;
+  const editing = selected ? Boolean(editingById[selected.id]) : false;
+  const conflict = selected ? conflictById[selected.id] ?? "" : "";
+  const showDiff = selected ? Boolean(showDiffById[selected.id]) : false;
+  const isDirty = merged.isDirty;
+  const autoMergedFields = merged.autoMergedFields;
+  const conflictFields = merged.conflictFields;
+  const unresolvedConflicts = merged.unresolvedConflicts;
+  const changedFields = merged.localDiffFields;
+
+  const setEditing = (next: boolean) => {
+    if (!selected) return;
+    setEditingById((prev) => ({ ...prev, [selected.id]: next }));
+  };
+
+  const setConflict = (msg: string) => {
+    if (!selected) return;
+    setConflictById((prev) => {
+      if (!msg) {
+        const next = { ...prev };
+        delete next[selected.id];
+        return next;
+      }
+      return { ...prev, [selected.id]: msg };
+    });
+  };
+
+  const updateDraftField = (key: string, value: string) => {
+    if (!selected) return;
+    setDraftsById((prev) => {
+      const existing = prev[selected.id];
+      const base = existing ? existing.base : savedDraft;
+      const nextEdits = { ...(existing?.edits ?? {}) };
+      const nextResolutions = { ...(existing?.resolutions ?? {}) };
+      if (value === (base[key] ?? "")) {
+        delete nextEdits[key];
+        delete nextResolutions[key];
+      } else {
+        nextEdits[key] = value;
+        if ((savedDraft[key] ?? "") !== (base[key] ?? "")) {
+          // User explicitly authored a value after seeing server change -> treat as explicit local resolution.
+          nextResolutions[key] = "local";
+        }
+      }
+      return {
+        ...prev,
+        [selected.id]: { base, edits: nextEdits, resolutions: nextResolutions },
+      };
+    });
+  };
+
+  const resolveFieldConflict = (key: string, choice: "server" | "local") => {
+    if (!selected) return;
+    setDraftsById((prev) => {
+      const existing = prev[selected.id];
+      if (!existing) return prev;
+      return {
+        ...prev,
+        [selected.id]: {
+          ...existing,
+          resolutions: { ...existing.resolutions, [key]: choice },
+        },
+      };
+    });
+  };
+
+  const clearProposalDraft = (proposalId: string) => {
+    setDraftsById((prev) => {
+      if (!(proposalId in prev)) return prev;
+      const next = { ...prev };
+      delete next[proposalId];
+      return next;
+    });
+    setEditingById((prev) => {
+      if (!(proposalId in prev)) return prev;
+      const next = { ...prev };
+      delete next[proposalId];
+      return next;
+    });
+    setConflictById((prev) => {
+      if (!(proposalId in prev)) return prev;
+      const next = { ...prev };
+      delete next[proposalId];
+      return next;
+    });
+    setShowDiffById((prev) => {
+      if (!(proposalId in prev)) return prev;
+      const next = { ...prev };
+      delete next[proposalId];
+      return next;
+    });
+  };
 
   useEffect(() => {
     setNote("");
-    setConflict("");
-    setEditing(false);
     setAskingSecret(false);
-    if (!selected) {
-      setPayloadDraft({});
-      return;
+    setDocTab("preview");
+    setPreviewModalOpen(false);
+  }, [selectedId]);
+
+  const cancelEdit = () => {
+    if (!selected) return;
+    clearProposalDraft(selected.id);
+  };
+
+  const reloadLatestProposal = async () => {
+    const pid = selected?.id;
+    const hadSession = Boolean(pid && draftsById[pid]);
+    await load();
+    if (pid) {
+      setConflictById((prev) => {
+        if (!(pid in prev)) return prev;
+        const next = { ...prev };
+        delete next[pid];
+        return next;
+      });
+      if (hadSession) {
+        setShowDiffById((prev) => ({ ...prev, [pid]: true }));
+        toast(tr("已刷新服务端最新提案，非冲突字段已自动合并，请核对差异后再保存"));
+      }
     }
-    const draft: Record<string, string> = {};
-    Object.entries(selected.payload ?? {}).forEach(([k, v]) => {
-      if (v === null || v === undefined) draft[k] = "";
-      else if (typeof v === "object") draft[k] = JSON.stringify(v);
-      else draft[k] = String(v);
-    });
-    setPayloadDraft(draft);
-  }, [selected]);
+  };
 
   const reveal = async () => {
     if (!selected) return;
@@ -115,32 +391,52 @@ export function ReviewView() {
 
   const savePayload = async () => {
     if (!selected) return;
-    setBusy(true);
-    try {
-      const payload: Record<string, unknown> = {};
-      Object.entries(payloadDraft).forEach(([k, v]) => {
-        const original = (selected.payload ?? {})[k];
-        if (typeof original === "object" && original !== null) {
-          try {
-            payload[k] = JSON.parse(v);
-          } catch {
-            payload[k] = v;
-          }
-        } else {
-          payload[k] = v;
+    if (unresolvedConflicts.length > 0) {
+      setShowDiffById((prev) => ({ ...prev, [selected.id]: true }));
+      toast(tr("仍有 {0} 个同字段冲突未选择保留版本，请先逐项确认后再保存", unresolvedConflicts.length), true);
+      return;
+    }
+    const payload: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(payloadDraft)) {
+      const original = (selected.payload ?? {})[k];
+      if (selected.kind === "document" && k === "tags") {
+        payload[k] = parseTagsInput(v);
+      } else if (typeof original === "object" && original !== null) {
+        try {
+          payload[k] = JSON.parse(v);
+        } catch {
+          toast(tr("字段 {0} 需要合法 JSON 格式，保存已取消", k), true);
+          return;
         }
-      });
+      } else {
+        payload[k] = v;
+      }
+    }
+    setBusy(true);
+    setConflict("");
+    try {
+      const nextSummary =
+        selected.kind === "document" && typeof payload.summary === "string"
+          ? payload.summary
+          : selected.summary;
       const data = await patch<{ proposal?: ProposalRow }>(
         `/api/proposals/${encodeURIComponent(selected.id)}`,
-        { payload, summary: selected.summary }
+        {
+          payload,
+          summary: nextSummary,
+          expected_hash: selected.content_hash,
+        }
       );
       toast(tr("提案已更新"));
-      setEditing(false);
+      clearProposalDraft(selected.id);
       await load();
       if (data?.proposal?.id) setSelectedId(data.proposal.id);
     } catch (err) {
       const message = err instanceof ApiError ? err.detail : tr("更新失败");
-      if (err instanceof ApiError && err.status === 409) setConflict(message);
+      if (err instanceof ApiError && err.status === 409) {
+        setConflict(message);
+        setShowDiffById((prev) => ({ ...prev, [selected.id]: true }));
+      }
       toast(message, true);
     } finally {
       setBusy(false);
@@ -149,6 +445,10 @@ export function ReviewView() {
 
   const approve = async () => {
     if (!selected) return;
+    if (isDirty) {
+      toast(tr("存在未保存的编辑修改，请先保存载荷或放弃修改后再批准"), true);
+      return;
+    }
     setBusy(true);
     setConflict("");
     try {
@@ -157,6 +457,7 @@ export function ReviewView() {
         note,
       });
       toast(selected.kind === "credential" ? tr("已批准并写入保险库") : tr("已批准并归档为文档"));
+      clearProposalDraft(selected.id);
       secret.hide(selected.id);
       await load();
       window.dispatchEvent(new Event("jh:proposals-changed"));
@@ -176,14 +477,21 @@ export function ReviewView() {
       return;
     }
     setBusy(true);
+    setConflict("");
     try {
-      await post(`/api/proposals/${encodeURIComponent(selected.id)}/reject`, { note: note.trim() });
+      await post(`/api/proposals/${encodeURIComponent(selected.id)}/reject`, {
+        note: note.trim(),
+        expected_hash: selected.content_hash,
+      });
       toast(tr("已驳回， jinghong 会收到原因"));
+      clearProposalDraft(selected.id);
       secret.hide(selected.id);
       await load();
       window.dispatchEvent(new Event("jh:proposals-changed"));
     } catch (err) {
-      toast(err instanceof ApiError ? err.detail : tr("驳回失败"), true);
+      const message = err instanceof ApiError ? err.detail : tr("驳回失败");
+      if (err instanceof ApiError && err.status === 409) setConflict(message);
+      toast(message, true);
     } finally {
       setBusy(false);
     }
@@ -216,26 +524,30 @@ export function ReviewView() {
         <div className="min-h-0 overflow-auto rounded-[9px] border border-line bg-panel p-2">
           {loading && <p className="p-2 text-[11px] text-tx3">{tr("正在读取提案…")}</p>}
           {!loading && !items.length && <EmptyState title={tr("暂无待审核提案")} desc={tr("jinghong 提交凭据或文档时会出现在这里。")} />}
-          {items.map((p) => (
-            <button
-              key={p.id}
-              type="button"
-              onClick={() => setSelectedId(p.id)}
-              className={`mb-1 block w-full rounded-md border px-2.5 py-2 text-left transition-colors hover:bg-accent/8 ${
-                selectedId === p.id ? "border-amber/32 bg-amber/6" : "border-line"
-              }`}
-            >
-              <span className="flex items-center gap-1.5">
-                <Pill tone="idle">{KIND_LABEL[p.kind] ?? p.kind}</Pill>
-                <span className="ml-auto font-mono text-[9.5px] text-tx3">{fmtRelative(p.created_at)}</span>
-              </span>
-              <b className="mt-1.5 block truncate text-[11.5px] font-medium">{p.title}</b>
-              <span className="block truncate text-[10px] text-tx3">
-                {p.agent_label}
-                {p.run_id ? ` · ${p.run_id}` : ""}
-              </span>
-            </button>
-          ))}
+          {items.map((p) => {
+            const hasLocalDraft = computeThreeWayDraft(draftsById[p.id], buildPayloadDraft(p.payload)).isDirty;
+            return (
+              <button
+                key={p.id}
+                type="button"
+                onClick={() => setSelectedId(p.id)}
+                className={`mb-1 block w-full rounded-md border px-2.5 py-2 text-left transition-colors hover:bg-accent/8 ${
+                  selectedId === p.id ? "border-amber/32 bg-amber/6" : "border-line"
+                }`}
+              >
+                <span className="flex items-center gap-1.5">
+                  <Pill tone="idle">{KIND_LABEL[p.kind] ?? p.kind}</Pill>
+                  {hasLocalDraft && <Pill tone="warn">{tr("草稿")}</Pill>}
+                  <span className="ml-auto font-mono text-[9.5px] text-tx3">{fmtRelative(p.created_at)}</span>
+                </span>
+                <b className="mt-1.5 block truncate text-[11.5px] font-medium">{p.title}</b>
+                <span className="block truncate text-[10px] text-tx3">
+                  {p.agent_label}
+                  {p.run_id ? ` · ${p.run_id}` : ""}
+                </span>
+              </button>
+            );
+          })}
         </div>
 
         <div hidden={!items.length} className="min-h-0 overflow-auto rounded-[9px] border border-line bg-panel p-3">
@@ -278,47 +590,330 @@ export function ReviewView() {
                 </div>
               )}
 
-              <div className="mb-2 flex flex-col gap-1.5">
-                <div className="flex items-center gap-2">
-                  <span className="text-[10px] text-tx3">{tr("提案载荷")}</span>
-                  <span className="flex-1" />
-                  {editing ? (
-                    <>
-                      <Button size="sm" onClick={() => setEditing(false)} disabled={busy}>
-                        {tr("取消")}
+              {selected.kind === "document" ? (() => {
+                const docTitle = payloadDraft.title || selected.title;
+                const docSite = payloadDraft.site || selected.site;
+                const docSummary = payloadDraft.summary ?? selected.summary;
+                const docConfidence = (payloadDraft.confidence || String(selected.payload?.confidence ?? "medium")).toLowerCase();
+                const docTags = parseTagsInput(payloadDraft.tags);
+                const docBody = payloadDraft.body_md ?? String(selected.payload?.body_md ?? "");
+                return (
+                  <div className="mb-2.5 flex flex-col gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <div
+                        role="tablist"
+                        aria-label={tr("文档审批视图")}
+                        className="inline-flex items-center gap-1 rounded-[7px] border border-line bg-bg/70 p-0.5"
+                      >
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={docTab === "preview"}
+                          onClick={() => setDocTab("preview")}
+                          className={cn(
+                            "inline-flex h-6 items-center gap-1.5 rounded-[5px] px-2.5 text-[11px] font-medium transition-colors",
+                            docTab === "preview" ? "bg-panel text-tx shadow-xs" : "text-tx3 hover:text-tx"
+                          )}
+                        >
+                          <FileText size={12} strokeWidth={1.7} />
+                          {tr("文档预览")}
+                        </button>
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={docTab === "fields"}
+                          onClick={() => setDocTab("fields")}
+                          className={cn(
+                            "inline-flex h-6 items-center gap-1.5 rounded-[5px] px-2.5 text-[11px] font-medium transition-colors",
+                            docTab === "fields" ? "bg-panel text-tx shadow-xs" : "text-tx3 hover:text-tx"
+                          )}
+                        >
+                          <Code2 size={12} strokeWidth={1.7} />
+                          {tr("字段与编辑")}
+                        </button>
+                      </div>
+                      <span className="flex-1" />
+                      {docTab === "preview" ? (
+                        <Button size="sm" onClick={() => setPreviewModalOpen(true)}>
+                          <Maximize2 size={12} strokeWidth={1.7} />
+                          {tr("全屏预览")}
+                        </Button>
+                      ) : editing ? (
+                        <>
+                          <Button size="sm" onClick={cancelEdit} disabled={busy}>
+                            {tr("取消")}
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="primary"
+                            onClick={savePayload}
+                            disabled={busy || unresolvedConflicts.length > 0}
+                            title={unresolvedConflicts.length > 0 ? tr("请先解决同字段冲突后再保存") : undefined}
+                          >
+                            {tr("保存载荷")}
+                          </Button>
+                        </>
+                      ) : (
+                        <Button size="sm" onClick={() => setEditing(true)}>
+                          {tr("编辑")}
+                        </Button>
+                      )}
+                    </div>
+
+                    {docTab === "preview" ? (
+                      <div className="overflow-hidden rounded-[8px] border border-line bg-bg/70">
+                        <div className="flex flex-wrap items-center gap-1.5 border-b border-line bg-panel2/50 px-3 py-2">
+                          <span className="min-w-0 flex-1 truncate text-[12px] font-semibold text-tx" title={docTitle}>
+                            {docTitle}
+                          </span>
+                          {isDirty && <Pill tone="warn">{tr("未保存草稿")}</Pill>}
+                          {docSite && <Pill tone="idle">{docSite}</Pill>}
+                          <Pill tone={CONFIDENCE_TONE[docConfidence] ?? "idle"}>
+                            {tr("置信度")} {CONFIDENCE_LABEL[docConfidence] ?? docConfidence}
+                          </Pill>
+                        </div>
+                        {(docSummary || docTags.length > 0) && (
+                          <div className="flex flex-col gap-1.5 border-b border-line/70 bg-panel/40 px-3 py-2 text-[11px] text-tx2">
+                            {docSummary && <p className="leading-relaxed">{docSummary}</p>}
+                            {docTags.length > 0 && (
+                              <div className="flex flex-wrap gap-1">
+                                {docTags.map((tag) => (
+                                  <span
+                                    key={tag}
+                                    className="rounded bg-accent/10 px-1.5 py-0.5 font-mono text-[9.5px] text-accent"
+                                  >
+                                    #{tag}
+                                  </span>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        )}
+                        <div className="max-h-[380px] overflow-auto px-4 py-3 text-[12px] leading-[1.75] text-tx">
+                          <DocMarkdown text={docBody || tr("_（正文为空）_")} />
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="grid grid-cols-1 gap-1.5">
+                        {Object.keys(payloadDraft).length === 0 && (
+                          <p className="text-[10.5px] text-tx3">{tr("该提案没有可编辑字段。")}</p>
+                        )}
+                        {Object.entries(payloadDraft).map(([k, v]) => (
+                          <label key={k} className="flex flex-col gap-1">
+                            <span className="font-mono text-[9.5px] text-tx3">{k}</span>
+                            {k === "body_md" ? (
+                              <Textarea
+                                rows={12}
+                                readOnly={!editing}
+                                value={v}
+                                onChange={(e) => updateDraftField(k, e.target.value)}
+                                className={cn("font-mono text-[11px]", !editing && "bg-bg/50 text-tx2")}
+                              />
+                            ) : (
+                              <Input
+                                value={v}
+                                readOnly={!editing}
+                                onChange={(e) => updateDraftField(k, e.target.value)}
+                                className={editing ? "" : "border-transparent bg-transparent px-0"}
+                              />
+                            )}
+                          </label>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                );
+              })() : (
+                <div className="mb-2 flex flex-col gap-1.5">
+                  <div className="flex items-center gap-2">
+                    <span className="text-[10px] text-tx3">{tr("提案载荷")}</span>
+                    <span className="flex-1" />
+                    {editing ? (
+                      <>
+                        <Button size="sm" onClick={cancelEdit} disabled={busy}>
+                          {tr("取消")}
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="primary"
+                          onClick={savePayload}
+                          disabled={busy || unresolvedConflicts.length > 0}
+                          title={unresolvedConflicts.length > 0 ? tr("请先解决同字段冲突后再保存") : undefined}
+                        >
+                          {tr("保存载荷")}
+                        </Button>
+                      </>
+                    ) : (
+                      <Button size="sm" onClick={() => setEditing(true)}>
+                        {tr("编辑")}
                       </Button>
-                      <Button size="sm" variant="primary" onClick={savePayload} disabled={busy}>
-                        {tr("保存载荷")}
-                      </Button>
-                    </>
-                  ) : (
-                    <Button size="sm" onClick={() => setEditing(true)}>
-                      {tr("编辑")}
+                    )}
+                  </div>
+                  <div className="grid grid-cols-1 gap-1.5">
+                    {Object.keys(payloadDraft).length === 0 && (
+                      <p className="text-[10.5px] text-tx3">{tr("该提案没有可编辑字段。")}</p>
+                    )}
+                    {Object.entries(payloadDraft).map(([k, v]) => (
+                      <label key={k} className="flex flex-col gap-1">
+                        <span className="font-mono text-[9.5px] text-tx3">{k}</span>
+                        <Input
+                          value={v}
+                          readOnly={!editing}
+                          onChange={(e) => updateDraftField(k, e.target.value)}
+                          className={editing ? "" : "border-transparent bg-transparent px-0"}
+                        />
+                      </label>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {(isDirty || autoMergedFields.length > 0) && (
+                <div className="mb-2 flex flex-col gap-2 rounded-md border border-amber/35 bg-amber/10 px-3 py-2 text-[11px] text-amber">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <AlertTriangle size={13} strokeWidth={1.7} className="flex-none" />
+                    <span className="min-w-0 flex-1">
+                      {unresolvedConflicts.length > 0
+                        ? tr("检测到 {0} 个同字段冲突，请逐项选择保留「服务端最新」或「本地草稿」后再保存。", unresolvedConflicts.length)
+                        : autoMergedFields.length > 0
+                        ? tr(
+                            "已自动合并其他窗口更新的字段（{0}），当前保留你的本地修改；核对无误后点击「保存载荷」。",
+                            autoMergedFields.map((f) => f.key).join(", ")
+                          )
+                        : tr("当前有未保存的编辑修改，批准前请先保存载荷或放弃修改，以免预览与实际归档内容不一致。")}
+                    </span>
+                    <Button
+                      size="sm"
+                      onClick={() => setShowDiffById((prev) => ({ ...prev, [selected.id]: !prev[selected.id] }))}
+                      disabled={busy}
+                    >
+                      {showDiff ? tr("收起对比") : tr("对比服务端最新")}
                     </Button>
-                  )}
+                    <Button size="sm" onClick={cancelEdit} disabled={busy}>
+                      {tr("放弃修改")}
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="primary"
+                      onClick={savePayload}
+                      disabled={busy || unresolvedConflicts.length > 0}
+                      title={unresolvedConflicts.length > 0 ? tr("请先解决同字段冲突后再保存") : undefined}
+                    >
+                      {tr("保存载荷")}
+                    </Button>
+                  </div>
+                  {(showDiff || unresolvedConflicts.length > 0) &&
+                    (conflictFields.length > 0 || autoMergedFields.length > 0 || changedFields.length > 0) && (
+                      <div className="flex flex-col gap-2 rounded border border-amber/25 bg-bg/85 p-2 text-[10.5px] text-tx">
+                        {conflictFields.map(({ key, baseVal, serverVal, localVal, resolution }) => (
+                          <div key={`conflict-${key}`} className="grid grid-cols-1 gap-1.5 rounded border border-danger/35 bg-danger/5 p-2">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="font-mono text-[9.5px] font-semibold text-danger">{key}</span>
+                              <Pill tone={resolution ? "ok" : "err"}>
+                                {resolution === "server"
+                                  ? tr("已选：服务端最新")
+                                  : resolution === "local"
+                                  ? tr("已选：本地草稿")
+                                  : tr("同字段冲突 · 待选择")}
+                              </Pill>
+                              <span className="flex-1" />
+                              <Button
+                                size="sm"
+                                variant={resolution === "server" ? "primary" : "ghost"}
+                                onClick={() => resolveFieldConflict(key, "server")}
+                                disabled={busy}
+                              >
+                                {tr("采用服务端最新")}
+                              </Button>
+                              <Button
+                                size="sm"
+                                variant={resolution === "local" ? "primary" : "ghost"}
+                                onClick={() => resolveFieldConflict(key, "local")}
+                                disabled={busy}
+                              >
+                                {tr("保留本地修改")}
+                              </Button>
+                            </div>
+                            <div className="grid grid-cols-3 gap-2 max-[980px]:grid-cols-1">
+                              <div className="rounded border border-line bg-bg/70 p-1.5">
+                                <div className="mb-0.5 text-[9.5px] text-tx3">{tr("原始版本")}</div>
+                                <pre className="max-h-24 overflow-auto whitespace-pre-wrap break-all font-mono text-[10px] text-tx3">
+                                  {baseVal || tr("（空）")}
+                                </pre>
+                              </div>
+                              <div className="rounded border border-line bg-panel2/60 p-1.5">
+                                <div className="mb-0.5 text-[9.5px] text-tx2">{tr("服务端最新")}</div>
+                                <pre className="max-h-24 overflow-auto whitespace-pre-wrap break-all font-mono text-[10px] text-tx">
+                                  {serverVal || tr("（空）")}
+                                </pre>
+                              </div>
+                              <div className="rounded border border-amber/35 bg-amber/5 p-1.5">
+                                <div className="mb-0.5 text-[9.5px] text-amber">{tr("本地草稿")}</div>
+                                <pre className="max-h-24 overflow-auto whitespace-pre-wrap break-all font-mono text-[10px] text-tx">
+                                  {localVal || tr("（空）")}
+                                </pre>
+                              </div>
+                            </div>
+                          </div>
+                        ))}
+                        {autoMergedFields.map(({ key, baseVal, serverVal }) => (
+                          <div key={`merged-${key}`} className="grid grid-cols-1 gap-1 border-b border-line/60 pb-1.5 last:border-b-0 last:pb-0">
+                            <div className="flex items-center gap-1.5">
+                              <span className="font-mono text-[9.5px] font-semibold text-tx3">{key}</span>
+                              <Pill tone="ok">{tr("已自动合并服务端更新")}</Pill>
+                            </div>
+                            <div className="grid grid-cols-2 gap-2 max-[720px]:grid-cols-1">
+                              <div className="rounded border border-line bg-bg/60 p-1.5">
+                                <div className="mb-0.5 text-[9.5px] text-tx3">{tr("原始版本")}</div>
+                                <pre className="max-h-20 overflow-auto whitespace-pre-wrap break-all font-mono text-[10px] text-tx3">
+                                  {baseVal || tr("（空）")}
+                                </pre>
+                              </div>
+                              <div className="rounded border border-ok/30 bg-ok/5 p-1.5">
+                                <div className="mb-0.5 text-[9.5px] text-ok">{tr("服务端最新（已保留）")}</div>
+                                <pre className="max-h-20 overflow-auto whitespace-pre-wrap break-all font-mono text-[10px] text-tx">
+                                  {serverVal || tr("（空）")}
+                                </pre>
+                              </div>
+                            </div>
+                          </div>
+                        ))}
+                        {changedFields
+                          .filter((f) => !conflictFields.some((c) => c.key === f.key))
+                          .map(({ key, serverVal, draftVal }) => (
+                            <div key={`local-${key}`} className="grid grid-cols-1 gap-1 border-b border-line/60 pb-1.5 last:border-b-0 last:pb-0">
+                              <span className="font-mono text-[9.5px] font-semibold text-tx3">{key}</span>
+                              <div className="grid grid-cols-2 gap-2 max-[720px]:grid-cols-1">
+                                <div className="rounded border border-line bg-panel2/50 p-1.5">
+                                  <div className="mb-0.5 text-[9.5px] text-tx3">{tr("服务端最新")}</div>
+                                  <pre className="max-h-24 overflow-auto whitespace-pre-wrap break-all font-mono text-[10px] text-tx2">
+                                    {serverVal || tr("（空）")}
+                                  </pre>
+                                </div>
+                                <div className="rounded border border-amber/30 bg-amber/5 p-1.5">
+                                  <div className="mb-0.5 text-[9.5px] text-amber">{tr("本地草稿")}</div>
+                                  <pre className="max-h-24 overflow-auto whitespace-pre-wrap break-all font-mono text-[10px] text-tx">
+                                    {draftVal || tr("（空）")}
+                                  </pre>
+                                </div>
+                              </div>
+                            </div>
+                          ))}
+                      </div>
+                    )}
                 </div>
-                <div className="grid grid-cols-1 gap-1.5">
-                  {Object.keys(payloadDraft).length === 0 && (
-                    <p className="text-[10.5px] text-tx3">{tr("该提案没有可编辑字段。")}</p>
-                  )}
-                  {Object.entries(payloadDraft).map(([k, v]) => (
-                    <label key={k} className="flex flex-col gap-1">
-                      <span className="font-mono text-[9.5px] text-tx3">{k}</span>
-                      <Input
-                        value={v}
-                        readOnly={!editing}
-                        onChange={(e) => setPayloadDraft((d) => ({ ...d, [k]: e.target.value }))}
-                        className={editing ? "" : "border-transparent bg-transparent px-0"}
-                      />
-                    </label>
-                  ))}
-                </div>
-              </div>
+              )}
 
               {conflict && (
-                <div className="mb-2 flex items-start gap-2 rounded-md border border-danger/30 bg-danger/10 px-3 py-2 text-[11px] text-danger">
-                  <AlertTriangle size={13} strokeWidth={1.7} className="mt-px flex-none" />
-                  <span>{conflict}{tr("（内容已变更，请刷新后重新核对）")}</span>
+                <div className="mb-2 flex flex-wrap items-center gap-2 rounded-md border border-danger/30 bg-danger/10 px-3 py-2 text-[11px] text-danger">
+                  <AlertTriangle size={13} strokeWidth={1.7} className="flex-none" />
+                  <span className="min-w-0 flex-1">
+                    {conflict}
+                    {isDirty ? tr("（已保留你当前的编辑草稿，可先复制或点击刷新重新核对）") : ""}
+                  </span>
+                  <Button size="sm" onClick={reloadLatestProposal} disabled={busy}>
+                    {tr("刷新最新提案")}
+                  </Button>
                 </div>
               )}
 
@@ -332,7 +927,13 @@ export function ReviewView() {
                   <X size={13} strokeWidth={1.7} />
                   {tr("驳回")}
                 </Button>
-                <Button size="sm" variant="amber" onClick={approve} disabled={busy}>
+                <Button
+                  size="sm"
+                  variant="amber"
+                  onClick={approve}
+                  disabled={busy || isDirty}
+                  title={isDirty ? tr("请先保存载荷或放弃未保存修改后再批准") : undefined}
+                >
                   <Check size={13} strokeWidth={1.7} />
                   {tr("批准写入")}
                 </Button>
@@ -349,6 +950,31 @@ export function ReviewView() {
           )}
         </div>
       </div>
+
+      <Dialog
+        open={previewModalOpen && selected?.kind === "document"}
+        onClose={() => setPreviewModalOpen(false)}
+        title={payloadDraft.title || selected?.title || tr("文档预览")}
+        description={`${tr("站点")} ${payloadDraft.site || selected?.site || tr("未标站点")}${
+          (payloadDraft.summary ?? selected?.summary) ? ` · ${payloadDraft.summary ?? selected?.summary}` : ""
+        }`}
+        width={900}
+        footer={
+          <Button size="sm" onClick={() => setPreviewModalOpen(false)}>
+            {getLocale() === "en" ? "Close" : "关闭"}
+          </Button>
+        }
+      >
+        {isDirty && (
+          <div className="mt-2 flex items-center gap-2 rounded-md border border-amber/35 bg-amber/10 px-3 py-1.5 text-[11px] text-amber">
+            <AlertTriangle size={13} strokeWidth={1.7} className="flex-none" />
+            <span>{tr("当前有未保存的编辑修改，批准前请先保存载荷或放弃修改，以免预览与实际归档内容不一致。")}</span>
+          </div>
+        )}
+        <div className="mt-2 max-h-[68vh] overflow-auto rounded-[8px] border border-line bg-bg/70 px-5 py-4 text-[12.5px] leading-[1.75] text-tx">
+          <DocMarkdown text={(payloadDraft.body_md ?? String(selected?.payload?.body_md ?? "")) || tr("_（正文为空）_")} />
+        </div>
+      </Dialog>
 
       <Dialog
         open={askingSecret}

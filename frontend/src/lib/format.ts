@@ -75,3 +75,21 @@ export async function copyText(text: string) {
     return ok;
   }
 }
+
+export async function copyAsyncText(loader: () => Promise<string>): Promise<boolean> {
+  let pending: Promise<string> | null = null;
+  const loadOnce = () => (pending ??= loader());
+  if (typeof ClipboardItem !== "undefined" && navigator.clipboard?.write) {
+    try {
+      const item = new ClipboardItem({
+        "text/plain": loadOnce().then((text) => new Blob([text], { type: "text/plain" })),
+      });
+      await navigator.clipboard.write([item]);
+      return true;
+    } catch {
+      /* 非 HTTPS 或剪贴板权限受限时走下方降级 */
+    }
+  }
+  const text = await loadOnce();
+  return copyText(text);
+}

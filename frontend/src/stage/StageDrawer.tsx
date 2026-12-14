@@ -8,6 +8,9 @@ import { toast } from "@/stores/toast";
 import { cn } from "@/components/ui/cn";
 
 interface BrowserInfo {
+  session_id?: string;
+  run_id?: string;
+  browser_id?: string;
   running?: boolean;
   display?: string;
   capture_id?: string;
@@ -74,11 +77,22 @@ export function StageDrawer({ mobile }: { mobile: boolean }) {
     const list: Array<{ key: string; label: string; info: BrowserInfo }> = [];
     Object.entries(sessions).forEach(([key, info]) => {
       if (!info?.running) return;
-      const matchesBase = key === base || key.startsWith(`${base}__`);
+      const sepIdx = key.indexOf("::");
+      const keyRun = sepIdx >= 0 ? key.slice(0, sepIdx) : key;
+      const ownerRun = typeof info.run_id === "string" && info.run_id.trim() ? info.run_id.trim() : keyRun;
+      const matchesBase = ownerRun === base;
       if (filterRunAway && !matchesBase) return;
-      list.push({ key, label: key === base ? "default" : key.slice(base.length + 2), info });
+      const label =
+        typeof info.browser_id === "string" && info.browser_id.trim()
+          ? info.browser_id.trim()
+          : sepIdx >= 0
+            ? key.slice(sepIdx + 2) || "default"
+            : key === base
+              ? "default"
+              : key;
+      list.push({ key, label, info });
     });
-    list.sort((a, b) => (a.key === base ? -1 : b.key === base ? 1 : a.label.localeCompare(b.label)));
+    list.sort((a, b) => (a.label === "default" ? -1 : b.label === "default" ? 1 : a.label.localeCompare(b.label)));
     return list;
   }, [sessions, base, filterRunAway]);
 
@@ -115,9 +129,11 @@ export function StageDrawer({ mobile }: { mobile: boolean }) {
         const up = await post<{ exit_code?: number; stderr?: string }>("/api/system/docker/up");
         if (up?.exit_code && up.exit_code !== 0) throw new Error(up.stderr || tr("沙盒容器启动失败"));
       }
-      const target = base;
+      const target = `${base}::default`;
       const r = await post<BrowserInfo>("/api/browser/start", {
         session_id: target,
+        run_id: base,
+        browser_id: "default",
         use_slot_id: 0,
         use_proxy: true,
         block_heavy_media: false,
@@ -125,7 +141,7 @@ export function StageDrawer({ mobile }: { mobile: boolean }) {
       toast(tr("实时浏览器已开机{0}", r?.display ? `（${r.display}）` : ""));
       const next = await get<StatusResp>("/api/system/status");
       setStatus(next);
-      setSelected(target);
+      setSelected(typeof r?.session_id === "string" && r.session_id ? r.session_id : target);
     } catch (err: any) {
       toast(err?.message ?? tr("启动浏览器失败"), true);
     } finally {

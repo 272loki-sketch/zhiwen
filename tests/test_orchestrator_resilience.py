@@ -17,6 +17,8 @@ from host.agent_orchestrator import (
     ActiveRunState,
     AgentOrchestrator,
     context_char_budget_for_model,
+    make_browser_session_key,
+    parse_browser_session_key,
 )
 
 
@@ -94,20 +96,40 @@ def test_slot_allocation_is_bounded_and_reusable(tmp_path: Path) -> None:
     assert 1 <= fallback <= MAX_SLOTS
 
 
+def test_make_browser_session_key_is_collision_free_with_legacy_double_underscore() -> None:
+    child_key = make_browser_session_key("run_legacy", "case1")
+    legacy_default_key = make_browser_session_key("run_legacy__case1", "default")
+    assert child_key == "run_legacy::case1"
+    assert legacy_default_key == "run_legacy__case1::default"
+    assert child_key != legacy_default_key
+    assert parse_browser_session_key(child_key) == ("run_legacy", "case1")
+    assert parse_browser_session_key(legacy_default_key) == ("run_legacy__case1", "default")
+    assert parse_browser_session_key("run_legacy__case1") == ("run_legacy__case1", "default")
+
+
 def test_release_run_slots_frees_children_and_reuses_slot(tmp_path: Path) -> None:
     orc = _make_orchestrator(tmp_path)
-    orc.get_slot_id_for_session("run_a")
-    orc.get_slot_id_for_session("run_a__b1")
+    k_default = make_browser_session_key("run_a", "default")
+    k_b1 = make_browser_session_key("run_a", "b1")
+    k_b2 = make_browser_session_key("run_a", "b2")
+    # Independent siblings: one shares prefix "run_a", two are legacy `__` runs that MUST NOT collide.
+    k_ab = make_browser_session_key("run_ab", "default")
+    k_legacy_b1 = make_browser_session_key("run_a__b1", "default")
+    orc.get_slot_id_for_session(k_default, run_id="run_a")
+    orc.get_slot_id_for_session(k_b1, run_id="run_a")
+    orc.get_slot_id_for_session(k_b2, run_id="run_a")
+    orc.get_slot_id_for_session(k_ab, run_id="run_ab")
+    orc.get_slot_id_for_session(k_legacy_b1, run_id="run_a__b1")
     orc.get_slot_id_for_session("run_a__b2")
-    # A sibling run shares the "run_a" prefix but is a different run.
-    orc.get_slot_id_for_session("run_ab")
 
     released = orc._release_run_slots("run_a")
     assert released == 3
-    assert "run_a" not in orc._session_slots
-    assert "run_a__b1" not in orc._session_slots
-    assert "run_a__b2" not in orc._session_slots
-    assert "run_ab" in orc._session_slots
+    assert k_default not in orc._session_slots
+    assert k_b1 not in orc._session_slots
+    assert k_b2 not in orc._session_slots
+    assert k_ab in orc._session_slots
+    assert k_legacy_b1 in orc._session_slots
+    assert "run_a__b2" in orc._session_slots
 
     # Freed slots are handed out again.
     assert orc.get_slot_id_for_session("run_new") == 1

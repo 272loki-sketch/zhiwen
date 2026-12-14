@@ -102,7 +102,7 @@ export function Composer({ runId, draftKey, folderId, text, setText, onStart }: 
       });
       setText("");
       clearPicks(composerKey);
-      if (!runId && res?.run_id) onStart(res.run_id);
+      if (res?.run_id && res.run_id !== runId) onStart(res.run_id);
       void loadRuns();
     } catch (err: any) {
       toast(err?.message ?? tr("发送失败"), true);
@@ -114,8 +114,14 @@ export function Composer({ runId, draftKey, folderId, text, setText, onStart }: 
   const stop = async () => {
     if (!runId) return;
     try {
-      await post(`/api/agent/runs/${encodeURIComponent(runId)}/stop`);
-      toast(tr("已请求停止"));
+      const res = await post<{ persisted?: boolean; persist_warning?: string }>(
+        `/api/agent/runs/${encodeURIComponent(runId)}/stop`
+      );
+      if (res?.persisted === false && res?.persist_warning) {
+        toast(res.persist_warning, true);
+      } else {
+        toast(tr("已请求停止"));
+      }
     } catch (err: any) {
       toast(err?.message ?? tr("停止失败"), true);
     }

@@ -2,9 +2,8 @@ import { tr } from "@/i18n";
 import { getLocale } from "@/i18n/locale";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, Download, FilePlus2, Pencil, RefreshCw, Search, Trash2, Upload } from "lucide-react";
-import ReactMarkdown from "react-markdown";
-import remarkGfm from "remark-gfm";
 import { ApiError, del, get, listOf, patch, post } from "@/lib/api";
+import { DocMarkdown } from "./DocMarkdown";
 import type { DocEntry } from "@/lib/types";
 import { fmtDay } from "@/lib/format";
 import { toast } from "@/stores/toast";
@@ -148,17 +147,27 @@ export function DocsView() {
 
   const save = async () => {
     if (!editor) return;
-    if (!editor.title.trim()) return toast(tr("请填写文档标题"), true);
+    const cleanSite = editor.site.trim();
+    const cleanTitle = editor.title.trim();
+    const cleanSummary = editor.summary.trim();
+    if (!cleanSite) return toast(tr("请填写文档站点域名"), true);
+    if (!cleanTitle) return toast(tr("请填写文档标题"), true);
+    if (cleanTitle.length > 200) return toast(tr("文档标题超出长度限制（最多 200 个字符）"), true);
+    if (cleanSummary.length > 1000) return toast(tr("文档摘要超出长度限制（最多 1000 个字符）"), true);
+    if (!editor.body_md.trim()) return toast(tr("请填写文档正文"), true);
+    const parsedTags = editor.tags
+      .split(/[,，、;；]+/)
+      .map((t) => t.trim())
+      .filter(Boolean);
+    if (parsedTags.length > 20) return toast(tr("文档标签数量超出限制（最多 20 个）"), true);
+    if (parsedTags.some((t) => t.length > 40)) return toast(tr("单个标签超出长度限制（最多 40 个字符）"), true);
     setSaving(true);
     try {
-      const tags = editor.tags
-        .split(",")
-        .map((t) => t.trim())
-        .filter(Boolean);
+      const tags = parsedTags;
       const body = {
-        site: editor.site.trim(),
-        title: editor.title.trim(),
-        summary: editor.summary.trim(),
+        site: cleanSite,
+        title: cleanTitle,
+        summary: cleanSummary,
         body_md: editor.body_md,
         tags,
         confidence: editor.confidence,
@@ -265,8 +274,16 @@ export function DocsView() {
   const download = () => {
     if (!detail) return;
     const yamlStr = (v: string) => JSON.stringify(String(v ?? "").replace(/\r?\n+/g, " ").trim());
-    const rawBody = (detail.body_md || "").replace(/^\ufeff/, "").replace(/\r\n/g, "\n");
-    const strippedBody = rawBody.replace(/^---\n[\s\S]*?\n---(?:\n+|$)/, "").trim();
+    // Strip only leading/trailing blank lines so meaningful Markdown indentation (e.g. 4-space code blocks) stays intact.
+    const stripEdgeNewlines = (s: string) => s.replace(/^\n+|\n+$/g, "");
+    const rawBody = (detail.body_md || "").replace(/^\ufeff/, "").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+    // Only strip a leading frontmatter block when it explicitly declares `format: jinghong-doc/v1`,
+    // never when the body begins with regular Markdown `---` horizontal rules.
+    const fmMatch = rawBody.match(/^---[ \t]*\n([\s\S]*?)\n---[ \t]*(?:\n+|$)/);
+    const strippedBody =
+      fmMatch && /^\s*format\s*:\s*["']?jinghong-doc\/v1["']?\s*$/im.test(fmMatch[1])
+        ? stripEdgeNewlines(rawBody.slice(fmMatch[0].length))
+        : stripEdgeNewlines(rawBody);
     const tags = Array.isArray(detail.tags) ? detail.tags.filter(Boolean) : [];
     const exported = [
       "---",
@@ -449,41 +466,7 @@ export function DocsView() {
                         </>
                       ) : null}
                     </p>
-                    <div className="md-body">
-                      <ReactMarkdown
-                        remarkPlugins={[remarkGfm]}
-                        components={{
-                          h1: (p) => <h1 className="mb-2 mt-4 border-b border-line pb-1 text-[16px] font-semibold" {...p} />,
-                          h2: (p) => <h2 className="mb-1.5 mt-4 text-[14px] font-semibold" {...p} />,
-                          h3: (p) => <h3 className="mb-1 mt-3 text-[12.5px] font-semibold" {...p} />,
-                          p: (p) => <p className="mb-2 leading-[1.75]" {...p} />,
-                          ul: (p) => <ul className="mb-2 ml-5 list-disc space-y-1" {...p} />,
-                          ol: (p) => <ol className="mb-2 ml-5 list-decimal space-y-1" {...p} />,
-                          blockquote: (p) => (
-                            <blockquote className="my-2 border-l-2 border-accent/30 pl-3 text-tx2" {...p} />
-                          ),
-                          code: (p) => (
-                            <code className="rounded bg-accent/10 px-1 py-px font-mono text-[11px]" {...p} />
-                          ),
-                          pre: (p) => (
-                            <pre
-                              className="my-2 overflow-auto rounded-md border border-line bg-bg p-2.5 font-mono text-[10.5px] leading-relaxed"
-                              {...p}
-                            />
-                          ),
-                          table: (p) => (
-                            <div className="my-2 overflow-auto">
-                              <table className="w-full border-collapse text-[11px]" {...p} />
-                            </div>
-                          ),
-                          th: (p) => <th className="border border-line bg-panel2 px-2 py-1 text-left font-semibold" {...p} />,
-                          td: (p) => <td className="border border-line px-2 py-1" {...p} />,
-                          a: (p) => <a className="text-accent underline" target="_blank" rel="noreferrer" {...p} />,
-                        }}
-                      >
-                        {detail.body_md || tr("_（正文为空）_")}
-                      </ReactMarkdown>
-                    </div>
+                    <DocMarkdown text={detail.body_md || tr("_（正文为空）_")} />
                   </article>
                 </div>
               </>
@@ -621,7 +604,7 @@ export function DocsView() {
               <ul className="ml-4 list-disc space-y-0.5 text-tx3">
                 <li>{tr("支持直接导入从 jinghong 导出的文档（含 format: jinghong-doc/v1 元数据头）")}</li>
                 <li>{tr("或按内置模板编写：一级标题（# 文档标题）+「## 站点」有效域名 +「## 摘要」")}</li>
-                <li>{tr("模板方式需至少包含一个非空内置正文章节（## 关键信息 / ## 操作步骤 / ## 风险与备注 / ## 证据）")}</li>
+                <li>{tr("模板方式需至少包含一个非空内置正文章节（## 关键信息 / ## 核心代码实现 / ## 操作步骤 / ## 风险与备注）")}</li>
                 <li>{tr("可选「## 标签」「## 置信度」（low / medium / high）；正文禁止包含明文凭据")}</li>
               </ul>
             </div>

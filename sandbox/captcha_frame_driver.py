@@ -24,7 +24,7 @@ from typing import Any
 from playwright.async_api import Locator, Page
 
 from .camoufox_driver import _jpeg_size
-from .path_guard import resolve_output_path
+from .path_guard import parse_session_key, resolve_output_path
 
 ANCHOR_SELECTOR = "iframe[src*='recaptcha/api2/anchor']"
 BFRAME_SELECTOR = "iframe[src*='recaptcha/api2/bframe']"
@@ -59,7 +59,8 @@ class CaptchaDriverError(ValueError):
 
 
 def _session_dir(session_id: str) -> Path:
-    path = resolve_output_path("captcha", session_id)
+    task_id, bid = parse_session_key(session_id)
+    path = resolve_output_path("captcha", task_id, browser_id="" if bid == "default" else bid)
     path.mkdir(parents=True, exist_ok=True)
     return path
 

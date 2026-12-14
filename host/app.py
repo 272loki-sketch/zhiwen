@@ -192,6 +192,7 @@ class VaultEntryPatchPayload(BaseModel):
 
 class VaultRevealPayload(BaseModel):
     confirm: bool = False
+    purpose: Literal["reveal", "copy"] = "reveal"
 
 
 class DocumentPayload(BaseModel):
@@ -223,7 +224,8 @@ class DocumentUploadPayload(BaseModel):
 
 class ProposalPatchPayload(BaseModel):
     payload: dict[str, Any]
-    summary: str = ""
+    summary: str | None = None
+    expected_hash: str | None = None
 
 
 class ProposalApprovePayload(BaseModel):
@@ -233,6 +235,7 @@ class ProposalApprovePayload(BaseModel):
 
 class ProposalRejectPayload(BaseModel):
     note: str = ""
+    expected_hash: str | None = None
 
 
 def _clear_workspace(store: HostStateStore, scope: str) -> int:
@@ -312,6 +315,8 @@ class AppRollbackPayload(BaseModel):
 
 class BrowserStartPayload(BaseModel):
     session_id: str = ""
+    run_id: str = ""
+    browser_id: str = ""
     use_slot_id: int = 0
     use_proxy: bool = True
     capture_id: str = ""
@@ -320,6 +325,7 @@ class BrowserStartPayload(BaseModel):
 
 class BrowserSessionPayload(BaseModel):
     session_id: str = ""
+    run_id: str = ""
     include_children: bool = False
 
 
@@ -710,8 +716,9 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         if not entry:
             raise HTTPException(status_code=404, detail="凭据条目不存在")
+        action = "copy" if payload.purpose == "copy" else "reveal"
         store.log_audit(
-            "vault", "reveal", {"entry_id": entry_id, "site": entry.get("site", ""), "label": entry.get("label", "")}
+            "vault", action, {"entry_id": entry_id, "site": entry.get("site", ""), "label": entry.get("label", "")}
         )
         return {"entry": entry, "revealed_at": time.time()}
 
@@ -843,11 +850,16 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
     @app.patch("/api/proposals/{proposal_id}")
     async def proposals_update(proposal_id: str, payload: ProposalPatchPayload) -> dict[str, Any]:
         try:
-            proposal = store.update_proposal(proposal_id, payload.payload, summary=payload.summary)
+            proposal = store.update_proposal(
+                proposal_id,
+                payload.payload,
+                summary=payload.summary,
+                expected_hash=payload.expected_hash,
+            )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="提案不存在") from exc
         except ValueError as exc:
-            status_code = 400 if "已处理" in str(exc) else 409
+            status_code = 409 if "内容已变更" in str(exc) else 400
             raise HTTPException(status_code=status_code, detail=str(exc)) from exc
         return {"proposal": proposal}
 
@@ -885,11 +897,16 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
     @app.post("/api/proposals/{proposal_id}/reject")
     async def proposals_reject(proposal_id: str, payload: ProposalRejectPayload | None = None) -> dict[str, Any]:
         try:
-            proposal = store.reject_proposal(proposal_id, note=(payload.note if payload else ""))
+            proposal = store.reject_proposal(
+                proposal_id,
+                note=(payload.note if payload else ""),
+                expected_hash=(payload.expected_hash if payload else None),
+            )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="提案不存在") from exc
         except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            status_code = 409 if "内容已变更" in str(exc) else 400
+            raise HTTPException(status_code=status_code, detail=str(exc)) from exc
         return {"proposal": proposal}
 
     # --- Custom AI Providers ---
@@ -1117,8 +1134,10 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
     @app.post("/api/browser/start")
     async def browser_start(payload: BrowserStartPayload) -> dict[str, Any]:
         try:
-            sid = (payload.session_id or "").strip()
-            slot_id = payload.use_slot_id or orchestrator.get_slot_id_for_session(sid)
+            rid = (payload.run_id or "").strip()
+            bid = (payload.browser_id or "").strip()
+            sid = (payload.session_id or "").strip() or (f"{rid}::{bid or 'default'}" if rid else "")
+            slot_id = payload.use_slot_id or orchestrator.get_slot_id_for_session(sid, run_id=rid)
             proxy_url = ""
             geo_profile: dict[str, Any] = {}
             if payload.use_proxy:
@@ -1137,9 +1156,11 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
                 "browser/start",
                 json_body={
                     "session_id": sid,
+                    "run_id": rid,
+                    "browser_id": bid,
                     "proxy_url": proxy_url,
                     "geo_profile": geo_profile,
-                    "capture_id": payload.capture_id or sid,
+                    "capture_id": payload.capture_id or (f"{rid}_{bid or 'default'}" if rid else sid),
                     "block_heavy_media": payload.block_heavy_media,
                 },
             )
@@ -1150,10 +1171,11 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
     async def browser_close(payload: BrowserSessionPayload) -> dict[str, Any]:
         try:
             sid = (payload.session_id or "").strip()
+            rid = (payload.run_id or "").strip()
             return await docker_mgr.sandbox_rpc(
                 "POST",
                 "browser/close",
-                json_body={"session_id": sid, "include_children": payload.include_children},
+                json_body={"session_id": sid, "run_id": rid, "include_children": payload.include_children},
             )
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
