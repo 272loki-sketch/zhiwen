@@ -415,7 +415,7 @@ def test_settings_store_encrypts_masks_and_clears_yescaptcha_key(tmp_path: Path)
 
 
 def test_yescaptcha_settings_and_test_api_routes(tmp_path: Path) -> None:
-    from unittest.mock import AsyncMock, patch
+    from unittest.mock import patch
     from fastapi.testclient import TestClient
     from host.app import create_workbench_app
 
