@@ -58,6 +58,16 @@ export interface TurnStep {
   ts: number;
 }
 
+export interface ChatReference {
+  id: string;
+  kind: "document" | "vault";
+  label: string;
+  site?: string;
+  entryKind?: string;
+  accountMasked?: string;
+  authorization?: string;
+}
+
 export interface Turn {
   id: string;
   role: "user" | "assistant";
@@ -65,6 +75,7 @@ export interface Turn {
   reasoning: string;
   tools: ToolCall[];
   steps?: TurnStep[];
+  references?: ChatReference[];
   hitl?: { reason: string; note: string; at: number };
   reference?: ReferenceRef;
   proposals?: { kind: "credential" | "document"; proposalId: string; title: string; site: string }[];

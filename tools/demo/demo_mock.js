@@ -730,6 +730,9 @@
         if (!body.confirm) return jsonResponse({ detail: "需要二次确认" }, 400);
         return jsonResponse({ entry: { ...(entry || {}), secret: "demo-secret-value" }, revealed_at: Date.now() / 1000 });
       }
+      if (method === "GET") {
+        return entry ? jsonResponse({ entry }) : jsonResponse({ detail: "凭据条目不存在" }, 404);
+      }
       if (method === "DELETE") {
         demo.vaultEntries = demo.vaultEntries.filter((v) => v.id !== id);
         return jsonResponse({ ok: true });

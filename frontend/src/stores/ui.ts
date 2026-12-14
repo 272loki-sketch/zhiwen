@@ -29,6 +29,12 @@ interface UiState {
   setFindPane: (id: string) => void;
   focusedTool: { runId: string; callId: string; seq: number } | null;
   focusToolCall: (runId: string, callId: string) => void;
+  focusedDocId: string;
+  focusedVault: { id: string; site?: string; query?: string } | null;
+  openDocument: (docId: string) => void;
+  openVaultEntry: (entry: { id: string; site?: string; label?: string }) => void;
+  clearFocusedDoc: () => void;
+  clearFocusedVault: () => void;
   settingsTab: "providers" | "proxies" | "runtimes" | "account";
   setView: (v: ViewName) => void;
   toggleTheme: () => void;
@@ -122,6 +128,34 @@ export const useUi = create<UiState>((set, get) => ({
     }));
     window.dispatchEvent(new CustomEvent("jh:focus-tool", { detail: { runId, callId } }));
   },
+  focusedDocId: "",
+  focusedVault: null,
+  openDocument: (docId) => {
+    const id = (docId || "").trim();
+    set({
+      view: "docs",
+      focusedDocId: id,
+      mobileSidebarOpen: false,
+      mobileInspectorOpen: false,
+      stageOpen: false,
+      findPane: "",
+    });
+  },
+  openVaultEntry: (entry) => {
+    const id = (entry?.id || "").trim();
+    set({
+      view: "vault",
+      focusedVault: id
+        ? { id, site: (entry.site || "").trim() || undefined, query: (entry.label || "").trim() || undefined }
+        : null,
+      mobileSidebarOpen: false,
+      mobileInspectorOpen: false,
+      stageOpen: false,
+      findPane: "",
+    });
+  },
+  clearFocusedDoc: () => set({ focusedDocId: "" }),
+  clearFocusedVault: () => set({ focusedVault: null }),
   settingsTab: "providers",
   setView: (view) => set({ view, mobileSidebarOpen: false, mobileInspectorOpen: false, stageOpen: false, findPane: "" }),
   toggleTheme: () => {

@@ -6,6 +6,7 @@ import { ApiError, del, get, listOf, patch, post } from "@/lib/api";
 import type { VaultEntry } from "@/lib/types";
 import { copyAsyncText, copyText, fmtDay } from "@/lib/format";
 import { toast } from "@/stores/toast";
+import { useUi } from "@/stores/ui";
 import { Button, EmptyState, IconButton, Input, Pill, Segment, Textarea } from "@/components/ui/primitives";
 import { Dialog, useConfirm } from "@/components/ui/Dialog";
 import { SecretCell, useSecretReveal } from "@/components/SecretReveal";
@@ -54,13 +55,59 @@ export function VaultView() {
   const [reviewId, setReviewId] = useState("");
   const [copyingId, setCopyingId] = useState("");
   const [copiedId, setCopiedId] = useState("");
+  const [highlightId, setHighlightId] = useState("");
   const copiedTimerRef = useRef<number | null>(null);
+  const highlightTimerRef = useRef<number | null>(null);
+  const focusSeqRef = useRef(0);
+  const tableRef = useRef<HTMLTableElement | null>(null);
+  const focusedVault = useUi((s) => s.focusedVault);
   const secret = useSecretReveal();
   const { confirm, confirmNode } = useConfirm();
 
   useEffect(() => {
+    if (!focusedVault) return;
+    const targetId = focusedVault.id;
+    useUi.getState().clearFocusedVault();
+    const seq = ++focusSeqRef.current;
+    setKind("all");
+    setQuery("");
+    get<{ entry?: VaultEntry }>(`/api/vault/entries/${encodeURIComponent(targetId)}`)
+      .then((data) => {
+        if (seq !== focusSeqRef.current) return;
+        const entry = data?.entry;
+        if (!entry) {
+          setSite("");
+          setHighlightId("");
+          toast(tr("该保险库条目不存在或已被删除"), true);
+          return;
+        }
+        setSite(entry.site || "");
+        setHighlightId(entry.id);
+        if (highlightTimerRef.current !== null) window.clearTimeout(highlightTimerRef.current);
+        highlightTimerRef.current = window.setTimeout(() => setHighlightId(""), 4500);
+      })
+      .catch((err) => {
+        if (seq !== focusSeqRef.current) return;
+        setSite("");
+        setHighlightId("");
+        if (err instanceof ApiError && err.status === 404) {
+          toast(tr("该保险库条目不存在或已被删除"), true);
+        } else {
+          toast(err instanceof ApiError ? err.detail : tr("保险库读取失败"), true);
+        }
+      });
+  }, [focusedVault]);
+
+  useEffect(() => {
+    if (!highlightId || loading) return;
+    const row = tableRef.current?.querySelector<HTMLElement>(`[data-vault-row="${highlightId.replace(/"/g, '\\"')}"]`);
+    row?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+  }, [highlightId, loading, entries]);
+
+  useEffect(() => {
     return () => {
       if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current);
+      if (highlightTimerRef.current !== null) window.clearTimeout(highlightTimerRef.current);
     };
   }, []);
 
@@ -343,7 +390,7 @@ export function VaultView() {
 
         <p className="text-[10px] text-tx3 min-[720px]:hidden">{tr("左右滑动查看凭据详情和操作")}</p>
         <div className="min-w-0 overflow-auto rounded-[9px] border border-line bg-panel">
-          <table className="w-full table-fixed border-collapse text-left" style={{ minWidth: 680 }}>
+          <table ref={tableRef} className="w-full table-fixed border-collapse text-left" style={{ minWidth: 680 }}>
             <colgroup>
               <col style={{ width: "28%" }} />
               <col style={{ width: 68 }} />
@@ -386,7 +433,15 @@ export function VaultView() {
               )}
               {!loading &&
                 entries.map((entry) => (
-                  <tr key={entry.id} className="border-t border-line align-middle transition-colors hover:bg-accent/5">
+                  <tr
+                    key={entry.id}
+                    data-vault-row={entry.id}
+                    className={
+                      highlightId === entry.id
+                        ? "border-t border-line align-middle bg-amber/10 ring-1 ring-inset ring-amber/35 transition-colors"
+                        : "border-t border-line align-middle transition-colors hover:bg-accent/5"
+                    }
+                  >
                     <td className="h-[46px] px-2.5">
                       <span className="block truncate text-[11.5px] text-tx" title={entry.label || tr("未命名条目")}>
                         {entry.label || tr("未命名条目")}

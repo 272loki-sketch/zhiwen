@@ -292,3 +292,71 @@ async def test_single_node_and_empty_list() -> None:
 
     result = await ToolDagScheduler(nodes, runner).run()
     assert result[0].result == "vp"
+
+
+@pytest.mark.asyncio
+async def test_same_site_proposals_serialize_without_cancelling_independent_followups() -> None:
+    nodes = build_dag(
+        [
+            FakeCall("p1", "document_propose_archive", {"site": "example.com", "title": "Doc 1"}),
+            FakeCall("p2", "document_propose_archive", {"site": "example.com", "title": "Doc 2"}),
+            FakeCall("p3", "document_propose_archive", {"site": "other.com", "title": "Doc 3"}),
+        ]
+    )
+    assert nodes[1].depends_on == []
+    assert nodes[1].ordered_after == ["p1"]
+    assert nodes[2].ordered_after == []
+
+    order: list[str] = []
+    same_site_active = 0
+    same_site_peak = 0
+
+    async def runner(node):
+        nonlocal same_site_active, same_site_peak
+        if node.id in ("p1", "p2"):
+            same_site_active += 1
+            same_site_peak = max(same_site_peak, same_site_active)
+        order.append(f"start:{node.id}")
+        await asyncio.sleep(0.03)
+        order.append(f"end:{node.id}")
+        if node.id in ("p1", "p2"):
+            same_site_active -= 1
+        if node.id == "p1":
+            return {"ok": False, "error": "first proposal rejected"}
+        return {"ok": True, "id": node.id}
+
+    result = await ToolDagScheduler(
+        nodes,
+        runner,
+        is_success=lambda val: not (isinstance(val, dict) and (val.get("ok") is False or val.get("error"))),
+    ).run()
+    states = {n.id: n.state for n in result}
+    assert same_site_peak == 1
+    assert order.index("end:p1") < order.index("start:p2")
+    assert states == {
+        "p1": NodeState.FAILED,
+        "p2": NodeState.SUCCEEDED,
+        "p3": NodeState.SUCCEEDED,
+    }
+
+
+@pytest.mark.asyncio
+async def test_explicit_depends_on_proposal_still_cancels_on_failure() -> None:
+    nodes = build_dag(
+        [
+            FakeCall("p1", "document_propose_archive", {"site": "example.com", "title": "Doc 1"}),
+            FakeCall("p2", "document_propose_archive", {"site": "example.com", "title": "Doc 2", "_depends_on": ["p1"]}),
+        ]
+    )
+    assert nodes[1].depends_on == ["p1"]
+    assert nodes[1].ordered_after == []
+
+    async def runner(node):
+        return {"ok": False, "error": "boom"} if node.id == "p1" else {"ok": True}
+
+    result = await ToolDagScheduler(
+        nodes,
+        runner,
+        is_success=lambda val: not (isinstance(val, dict) and val.get("ok") is False),
+    ).run()
+    assert [n.state for n in result] == [NodeState.FAILED, NodeState.CANCELLED]

@@ -340,3 +340,95 @@ def test_legacy_run_secret_scrubbing_and_redaction(tmp_path: Path) -> None:
     scrubbed_text = redact_secret_values(raw_text, [(vid, SECRET)])
     assert SECRET not in scrubbed_text
     assert scrubbed_text.count(f"{{{{vault:{vid}}}}}") == 3
+
+
+def test_user_and_agent_references_recorded_in_events_and_messages_without_secrets(tmp_path: Path) -> None:
+    store = HostStateStore(tmp_path / "data")
+    prov = store.upsert_provider(
+        name="TestLLM",
+        protocol="openai_chat",
+        base_url="https://llm.example/v1",
+        model="test-model",
+        api_key="sk-test",
+    )
+    doc = store.create_document(
+        site="northstar.example",
+        title="Northstar 登录分析",
+        summary="登录接口说明",
+        body_md="## 结论\n\n使用 `/api/login`。",
+    )
+    vault_entry = store.create_vault_entry(
+        site="northstar.example",
+        kind="account",
+        label="Northstar 测试账号",
+        account="qa_tester@northstar.example",
+        secret=SECRET,
+    )
+
+    turn = 0
+
+    class _FakeRefLLM:
+        async def stream_complete(self, *_a: Any, **_k: Any) -> NormalizedLLMResponse:
+            nonlocal turn
+            turn += 1
+            if turn == 1:
+                return NormalizedLLMResponse(
+                    content="",
+                    tool_calls=[
+                        NormalizedToolCall(id="tc_doc", name="document_reference", arguments={"doc_id": doc["id"]}),
+                        NormalizedToolCall(id="tc_vault", name="vault_reference", arguments={"entry_id": vault_entry["id"]}),
+                    ],
+                )
+            return NormalizedLLMResponse(content="已读取引用文档与凭据句柄。", tool_calls=[])
+
+        async def complete(self, *_a: Any, **_k: Any) -> NormalizedLLMResponse:
+            return NormalizedLLMResponse(content="引用测试", tool_calls=[])
+
+    orch = AgentOrchestrator(
+        store=store,
+        docker_mgr=AsyncMock(),
+        mail_gw=AsyncMock(),
+        llm_gw=_FakeRefLLM(),  # type: ignore[arg-type]
+        event_broadcaster=lambda *_a, **_k: None,
+    )
+
+    async def scenario() -> None:
+        started = await orch.start_or_continue_run(
+            prompt="核对这份文档和账号",
+            provider_id=prov["id"],
+            reference_targets=[
+                {"id": doc["id"], "kind": "document"},
+                {"id": vault_entry["id"], "kind": "vault"},
+                {"id": "doc_nonexistent", "kind": "document"},
+            ],
+        )
+        run = orch.active_runs[started["run_id"]]
+        assert run.task is not None
+        await run.task
+        await orch._flush_persist(run, timeout=5.0)
+
+        # User message event carries non-secret structured references for UI display.
+        user_ev = next(e for e in run.events if e["kind"] == "user_message")
+        assert [r["id"] for r in user_ev["references"]] == [doc["id"], vault_entry["id"]]
+        assert user_ev["references"][0]["label"] == "Northstar 登录分析"
+        assert user_ev["references"][0]["site"] == "northstar.example"
+        assert user_ev["references"][1]["label"] == "Northstar 测试账号"
+        assert user_ev["references"][1]["entry_kind"] == "account"
+        assert user_ev["references"][1]["account_masked"]
+        assert "secret" not in user_ev["references"][1]
+        assert SECRET not in json.dumps(user_ev, ensure_ascii=False)
+
+        # Agent-initiated / resolved reference_used events carry non-secret metadata too.
+        used_evs = [e for e in run.events if e["kind"] == "reference_used"]
+        assert {e["id"] for e in used_evs} == {doc["id"], vault_entry["id"]}
+        assert {e["ref_kind"] for e in used_evs} == {"document", "vault"}
+        assert SECRET not in json.dumps(used_evs, ensure_ascii=False)
+
+        # Reloaded SQLite run keeps structured user references and never stores plaintext secret.
+        saved = store.get_agent_run(run.run_id, include_messages=True)
+        assert saved is not None
+        user_msg = next(m for m in saved["messages"] if m.get("role") == "user")
+        assert [r["id"] for r in user_msg["references"]] == [doc["id"], vault_entry["id"]]
+        assert SECRET not in json.dumps(saved, ensure_ascii=False)
+
+    asyncio.run(scenario())

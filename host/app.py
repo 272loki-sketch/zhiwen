@@ -716,6 +716,13 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
     async def vault_list_entries(site: str = "", kind: str = "", q: str = "") -> dict[str, Any]:
         return {"entries": store.list_vault_entries(site=site, kind=kind, query=q)}
 
+    @app.get("/api/vault/entries/{entry_id}")
+    async def vault_get_entry(entry_id: str) -> dict[str, Any]:
+        entry = store.get_vault_entry(entry_id, reveal=False)
+        if not entry:
+            raise HTTPException(status_code=404, detail="凭据条目不存在")
+        return {"entry": entry}
+
     @app.get("/api/vault/sites")
     async def vault_list_sites() -> dict[str, Any]:
         return {"sites": store.list_vault_sites()}
@@ -1475,11 +1482,10 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
         saved = store.get_agent_run(run_id, include_messages=include_messages)
         if not saved:
             raise HTTPException(status_code=404, detail="Run not found")
-        if secret_pairs:
-            saved["events"] = redact_secret_values(saved.get("events") or [], secret_pairs)
-            saved["checkpoint"] = redact_secret_values(saved.get("checkpoint") or {}, secret_pairs)
-            if include_messages and "messages" in saved:
-                saved["messages"] = redact_secret_values(saved.get("messages") or [], secret_pairs)
+        saved["events"] = redact_secret_values(saved.get("events") or [], secret_pairs)
+        saved["checkpoint"] = redact_secret_values(saved.get("checkpoint") or {}, secret_pairs)
+        if include_messages and "messages" in saved:
+            saved["messages"] = redact_secret_values(saved.get("messages") or [], secret_pairs)
         return saved
 
     @app.patch("/api/agent/runs/{run_id}")

@@ -112,6 +112,24 @@ def resource_keys(tool: str, arguments: dict[str, Any]) -> tuple[str, ...]:
     return tuple(dict.fromkeys(keys))
 
 
+def serialization_keys(tool: str, arguments: dict[str, Any]) -> tuple[str, ...]:
+    """Ordering-only mutex keys.
+
+    Calls sharing a serialization key wait for the prior holder to reach any terminal state
+    (succeeded, failed, or cancelled) before starting, without inheriting failure cancellation.
+    """
+    args = arguments or {}
+    keys: list[str] = []
+    if tool in ("vault_propose_credential", "document_propose_archive"):
+        pkind = "credential" if tool == "vault_propose_credential" else "document"
+        psite = str(args.get("site") or "").strip().lower() or "default"
+        keys.append(f"proposal:{pkind}:{psite}")
+        rep = str(args.get("replace_proposal_id") or "").strip()
+        if rep:
+            keys.append(f"proposal:id:{rep}")
+    return tuple(dict.fromkeys(keys))
+
+
 @dataclass
 class ToolNode:
     id: str
@@ -119,8 +137,10 @@ class ToolNode:
     arguments: dict[str, Any]
     index: int
     depends_on: list[str] = field(default_factory=list)
+    ordered_after: list[str] = field(default_factory=list)
     policy: DependencyPolicy = DependencyPolicy.ALL_SUCCEEDED
     keys: tuple[str, ...] = ()
+    order_keys: tuple[str, ...] = ()
     state: NodeState = NodeState.QUEUED
     result: Any = None
     error: BaseException | None = None
@@ -154,6 +174,7 @@ def build_dag(tool_calls: Sequence[Any]) -> list[ToolNode]:
     """
     nodes: list[ToolNode] = []
     last_holder: dict[str, str] = {}
+    last_order_holder: dict[str, str] = {}
     by_id: dict[str, ToolNode] = {}
     last_barrier = ""
 
@@ -171,6 +192,7 @@ def build_dag(tool_calls: Sequence[Any]) -> list[ToolNode]:
             policy=policy,
         )
         node.keys = resource_keys(node.tool, raw_args)
+        node.order_keys = serialization_keys(node.tool, raw_args)
 
         dependencies = list(explicit)
         if last_barrier and last_barrier not in dependencies:
@@ -181,8 +203,17 @@ def build_dag(tool_calls: Sequence[Any]) -> list[ToolNode]:
                 dependencies.append(holder)
         node.depends_on = dependencies
 
+        ordered_after: list[str] = []
+        for okey in node.order_keys:
+            holder = last_order_holder.get(okey)
+            if holder and holder not in dependencies and holder not in ordered_after:
+                ordered_after.append(holder)
+        node.ordered_after = ordered_after
+
         for key in node.keys:
             last_holder[key] = node.id
+        for okey in node.order_keys:
+            last_order_holder[okey] = node.id
         if node.tool in {"task_checkpoint", "task_validate"}:
             for prior in nodes:
                 if prior.id != node.id and prior.id not in node.depends_on:
@@ -196,10 +227,11 @@ def build_dag(tool_calls: Sequence[Any]) -> list[ToolNode]:
         raise ValueError("Tool call ids must be unique within a turn")
     known_ids = set(ids)
     for node in nodes:
-        unknown = [parent for parent in node.depends_on if parent not in known_ids]
+        all_parents = (*node.depends_on, *node.ordered_after)
+        unknown = [parent for parent in all_parents if parent not in known_ids]
         if unknown:
             raise ValueError(f"Tool call {node.id} depends on unknown call id(s): {', '.join(unknown)}")
-        if node.id in node.depends_on:
+        if node.id in all_parents:
             raise ValueError(f"Tool call {node.id} cannot depend on itself")
 
     _validate_acyclic(nodes)
@@ -217,7 +249,8 @@ def _validate_acyclic(nodes: Sequence[ToolNode]) -> None:
         if call_id in visited:
             return
         visiting.add(call_id)
-        for parent_id in by_id[call_id].depends_on:
+        node = by_id[call_id]
+        for parent_id in (*node.depends_on, *node.ordered_after):
             visit(parent_id)
         visiting.remove(call_id)
         visited.add(call_id)
@@ -272,6 +305,10 @@ class ToolDagScheduler:
             if parent is None or not parent.terminal:
                 return False
             if succeeded_only and parent.state is not NodeState.SUCCEEDED:
+                return False
+        for parent_id in node.ordered_after:
+            parent = self.by_id.get(parent_id)
+            if parent is None or not parent.terminal:
                 return False
         return True
 
@@ -337,7 +374,7 @@ class ToolDagScheduler:
         for node in self.nodes:
             if node.state is not NodeState.QUEUED:
                 continue
-            parents = [self.by_id.get(p) for p in node.depends_on]
+            parents = [self.by_id.get(p) for p in (*node.depends_on, *node.ordered_after)]
             if any(p is None for p in parents):
                 node.state = NodeState.CANCELLED
                 continue
@@ -373,6 +410,7 @@ def preview_edges(nodes: Sequence[ToolNode]) -> list[dict[str, Any]]:
             "id": n.id,
             "tool": n.tool,
             "depends_on": list(n.depends_on),
+            "ordered_after": list(n.ordered_after),
             "policy": n.policy.value,
             "resources": list(n.keys),
         }

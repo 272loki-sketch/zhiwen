@@ -381,3 +381,409 @@ def test_overview_counts(client: TestClient, store: HostStateStore) -> None:
     assert data["runs_active"] == 0
     assert isinstance(data["generated_at"], float)
     assert "app_version" in data
+
+
+def test_same_run_pending_proposals_dedupe_and_support_replace_proposal_id(
+    client: TestClient, store: HostStateStore
+) -> None:
+    # Two distinct keys for the SAME site, kind, and service account MUST NOT overwrite each other.
+    p_ro = store.create_proposal(
+        kind="credential",
+        title="acme.example · 只读密钥",
+        site="acme.example",
+        summary="api_key 凭据待审核：svc@acme.example",
+        payload={
+            "site": "acme.example",
+            "kind": "api_key",
+            "label": "只读密钥",
+            "account": "svc@acme.example",
+            "note": "只读权限",
+        },
+        secret="sk_live_readonly_111111",
+        run_id="run_aws_1",
+    )
+    p_billing = store.create_proposal(
+        kind="credential",
+        title="acme.example · 账单密钥",
+        site="acme.example",
+        summary="api_key 凭据待审核：svc@acme.example",
+        payload={
+            "site": "acme.example",
+            "kind": "api_key",
+            "label": "账单密钥",
+            "account": "svc@acme.example",
+            "note": "账单权限",
+        },
+        secret="sk_live_billing_222222",
+        run_id="run_aws_1",
+    )
+    assert p_ro["id"] != p_billing["id"]
+    assert not p_ro.get("replaced")
+    assert not p_billing.get("replaced")
+    assert len(store.list_proposals("pending")) == 2
+    assert store.reveal_proposal_secret(p_ro["id"])["secret"] == "sk_live_readonly_111111"
+    assert store.reveal_proposal_secret(p_billing["id"])["secret"] == "sk_live_billing_222222"
+
+    # Exact identical duplicate submission in the same run auto-dedupes and preserves content_hash.
+    p_ro_dup = store.create_proposal(
+        kind="credential",
+        title="acme.example · 只读密钥",
+        site="acme.example",
+        summary="api_key 凭据待审核：svc@acme.example",
+        payload={
+            "site": "acme.example",
+            "kind": "api_key",
+            "label": "只读密钥",
+            "account": "svc@acme.example",
+            "note": "只读权限",
+        },
+        secret="sk_live_readonly_111111",
+        run_id="run_aws_1",
+    )
+    assert p_ro_dup["id"] == p_ro["id"]
+    assert p_ro_dup.get("replaced") is True
+    assert p_ro_dup["content_hash"] == p_ro["content_hash"]
+    assert len(store.list_proposals("pending")) == 2
+
+    # Replacing/correcting an existing pending credential requires explicit `replace_proposal_id`.
+    p_fixed = store.create_proposal(
+        kind="credential",
+        title="acme.example · 只读密钥 (已修正)",
+        site="acme.example",
+        summary="api_key 凭据待审核：svc-fixed@acme.example",
+        payload={
+            "site": "acme.example",
+            "kind": "api_key",
+            "label": "只读密钥 (已修正)",
+            "account": "svc-fixed@acme.example",
+            "note": "修正后的真实密钥",
+        },
+        secret="sk_live_readonly_fixed_999",
+        run_id="run_aws_1",
+        replace_proposal_id=p_ro["id"],
+    )
+    assert p_fixed["id"] == p_ro["id"]
+    assert p_fixed.get("replaced") is True
+    assert p_fixed["content_hash"] != p_ro["content_hash"]
+    assert p_fixed["payload"]["account"] == "svc-fixed@acme.example"
+    assert store.reveal_proposal_secret(p_ro["id"])["secret"] == "sk_live_readonly_fixed_999"
+    assert len(store.list_proposals("pending")) == 2
+
+    # Cross-run replace_proposal_id is refused.
+    with pytest.raises(ValueError, match="当前会话"):
+        store.create_proposal(
+            kind="credential",
+            title="acme.example · 越权替换",
+            site="acme.example",
+            summary="api_key",
+            payload={"site": "acme.example", "kind": "api_key", "label": "越权", "account": "evil@x.test"},
+            secret="EvilPass1!@#",
+            run_id="run_other",
+            replace_proposal_id=p_ro["id"],
+        )
+
+    # Document proposals: independent versions (v1 vs v2) and docs referencing an older proposal ID
+    # MUST NOT overwrite each other; only exact identical content auto-dedupes, and explicit
+    # `replace_proposal_id` performs an intentional in-place revision.
+    d1 = store.create_proposal(
+        kind="document",
+        title="Hoonify 发布说明（v1）",
+        site="hoonify.com",
+        summary="v1 摘要",
+        payload={"site": "hoonify.com", "title": "Hoonify 发布说明（v1）", "body_md": "## 结论\n\nv1 正文"},
+        run_id="run_doc_1",
+    )
+    d2 = store.create_proposal(
+        kind="document",
+        title="Hoonify 发布说明（v2）",
+        site="hoonify.com",
+        summary="v2 摘要",
+        payload={"site": "hoonify.com", "title": "Hoonify 发布说明（v2）", "body_md": "## 结论\n\nv2 正文"},
+        run_id="run_doc_1",
+    )
+    d_checklist = store.create_proposal(
+        kind="document",
+        title="Hoonify 验收清单",
+        site="hoonify.com",
+        summary=f"对照 {d1['id']} 逐项复核",
+        payload={
+            "site": "hoonify.com",
+            "title": "Hoonify 验收清单",
+            "body_md": f"## 验收项\n\n基于原手册 {d1['id']} 执行独立验收。",
+        },
+        run_id="run_doc_1",
+    )
+    assert len({d1["id"], d2["id"], d_checklist["id"]}) == 3
+    assert store.get_proposal(d1["id"])["payload"]["body_md"] == "## 结论\n\nv1 正文"
+
+    # Exact identical duplicate submission in the same run collapses into the existing pending proposal.
+    d1_dup = store.create_proposal(
+        kind="document",
+        title="Hoonify 发布说明（v1）",
+        site="hoonify.com",
+        summary="v1 摘要",
+        payload={"site": "hoonify.com", "title": "Hoonify 发布说明（v1）", "body_md": "## 结论\n\nv1 正文"},
+        run_id="run_doc_1",
+    )
+    assert d1_dup["id"] == d1["id"]
+    assert d1_dup.get("replaced") is True
+
+    # Explicit `replace_proposal_id` intentionally revises the targeted document in-place.
+    d1_revised = store.create_proposal(
+        kind="document",
+        title="Hoonify 发布说明（v1.1 修订）",
+        site="hoonify.com",
+        summary="v1.1 修订摘要",
+        payload={"site": "hoonify.com", "title": "Hoonify 发布说明（v1.1 修订）", "body_md": "## 结论\n\nv1.1 修订正文"},
+        run_id="run_doc_1",
+        replace_proposal_id=d1["id"],
+    )
+    assert d1_revised["id"] == d1["id"]
+    assert d1_revised.get("replaced") is True
+    assert store.get_proposal(d1["id"])["payload"]["body_md"] == "## 结论\n\nv1.1 修订正文"
+    doc_pendings = [p for p in store.list_proposals("pending") if p["kind"] == "document"]
+    assert len(doc_pendings) == 3
+
+
+async def test_vault_propose_credential_rejects_placeholders_and_serializes_in_dag(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+    from host.agent_orchestrator import ActiveRunState, AgentOrchestrator
+    from host.tool_dag import build_dag
+
+    store = HostStateStore(tmp_path)
+    orc = AgentOrchestrator(
+        store=store,
+        docker_mgr=None,  # type: ignore[arg-type]
+        mail_gw=None,  # type: ignore[arg-type]
+        llm_gw=None,  # type: ignore[arg-type]
+        event_broadcaster=lambda *_: None,
+    )
+    run = ActiveRunState(run_id="run_guard", title="AWS 注册测试", provider_id="p1")
+
+    for bad_secret in ("", "{{vault:redacted}}", "{{vault:vault_abc123}}", "<密码>", "******", "C4;h9R...C#12", "TODO"):
+        res = await orc._execute_tool(
+            run,
+            "vault_propose_credential",
+            {
+                "site": "aws.amazon.com",
+                "kind": "account",
+                "label": "AWS 根用户",
+                "account": "qa@icloud.com",
+                "secret": bad_secret,
+            },
+        )
+        assert res.get("ok") is False, (bad_secret, res)
+    assert store.list_proposals("pending") == []
+
+    # Valid submission followed by exact duplicate auto-dedupes; explicit replace_proposal_id updates in-place;
+    # a distinct second key for the same account stays independent.
+    r1 = await orc._execute_tool(
+        run,
+        "vault_propose_credential",
+        {
+            "site": "https://aws.amazon.com/console",
+            "kind": "account",
+            "label": "AWS 根用户 (旧)",
+            "account": "qa@icloud.com",
+            "secret": "FirstValidPass9!@#",
+        },
+    )
+    r1_dup = await orc._execute_tool(
+        run,
+        "vault_propose_credential",
+        {
+            "site": "aws.amazon.com",
+            "kind": "account",
+            "label": "AWS 根用户 (旧)",
+            "account": "qa@icloud.com",
+            "secret": "FirstValidPass9!@#",
+        },
+    )
+    r2 = await orc._execute_tool(
+        run,
+        "vault_propose_credential",
+        {
+            "site": "aws.amazon.com",
+            "kind": "account",
+            "label": "AWS 根用户 jinghong-qa-0147",
+            "account": "qa@icloud.com",
+            "secret": "C4;h9R!x2K#m8P",
+            "replace_proposal_id": r1["proposal_id"],
+        },
+    )
+    r3 = await orc._execute_tool(
+        run,
+        "vault_propose_credential",
+        {
+            "site": "aws.amazon.com",
+            "kind": "account",
+            "label": "AWS 备用密钥",
+            "account": "qa@icloud.com",
+            "secret": "SecondDistinctPass8!@#",
+        },
+    )
+    assert r1["ok"] is True and r1_dup["ok"] is True and r2["ok"] is True and r3["ok"] is True
+    assert r1["proposal_id"] == r1_dup["proposal_id"] == r2["proposal_id"]
+    assert r1_dup["replaced"] is True and r2["replaced"] is True
+    assert r3["proposal_id"] != r1["proposal_id"]
+    assert len(store.list_proposals("pending")) == 2
+
+    # Two proposal calls for the same site in the same turn serialize via `ordered_after`
+    # without inheriting failure cancellation through `depends_on`.
+    nodes = build_dag(
+        [
+            SimpleNamespace(id="c1", name="vault_propose_credential", arguments={"site": "aws.amazon.com", "account": "a"}),
+            SimpleNamespace(id="c2", name="vault_propose_credential", arguments={"site": "aws.amazon.com", "account": "a"}),
+        ]
+    )
+    assert "c1" in nodes[1].ordered_after
+    assert "c1" not in nodes[1].depends_on
+
+
+async def test_failed_credential_proposal_never_persists_plaintext_secret(tmp_path: Path) -> None:
+    import json
+    import sqlite3
+    from unittest.mock import AsyncMock
+    from host.agent_orchestrator import ActiveRunState, AgentOrchestrator
+    from host.llm_gateway import NormalizedLLMResponse, NormalizedToolCall
+
+    synth_secret = "FailedPropSecret!#9981"
+    raw_truncated_secret = "TruncatedRawSecret!#7742"
+    store = HostStateStore(tmp_path)
+    prov = store.upsert_provider(
+        name="TestLLM",
+        protocol="openai_chat",
+        base_url="https://llm.example/v1",
+        model="test-model",
+        api_key="sk-test",
+    )
+
+    step = 0
+
+    class _FakeLLM:
+        async def stream_complete(self, *_a, **_k) -> NormalizedLLMResponse:
+            nonlocal step
+            step += 1
+            if step == 1:
+                return NormalizedLLMResponse(
+                    content=f"尝试提交凭据 {synth_secret}",
+                    reasoning=f"核对密码 {synth_secret}",
+                    tool_calls=[
+                        NormalizedToolCall(
+                            id="tc_fail_missing_acc",
+                            name="vault_propose_credential",
+                            arguments={
+                                "site": "aws.amazon.com",
+                                "kind": "account",
+                                "label": "AWS 根用户",
+                                "account": "",  # missing account -> proposal fails
+                                "secret": synth_secret,
+                            },
+                        ),
+                        NormalizedToolCall(
+                            id="tc_fail_raw",
+                            name="vault_propose_credential",
+                            arguments={"_raw": f'{{"site":"aws.amazon.com","secret":"{raw_truncated_secret}'},
+                        ),
+                    ],
+                )
+            return NormalizedLLMResponse(content="done", tool_calls=[])
+
+    orc = AgentOrchestrator(
+        store=store,
+        docker_mgr=AsyncMock(),
+        mail_gw=AsyncMock(),
+        llm_gw=_FakeLLM(),  # type: ignore[arg-type]
+        event_broadcaster=lambda *_: None,
+    )
+    run = ActiveRunState(
+        run_id="run_secret_leak_check",
+        title="Failed Proposal Redaction",
+        provider_id=prov["id"],
+        messages=[{"role": "user", "content": "save credential"}],
+    )
+    orc.active_runs[run.run_id] = run
+    await orc._agent_loop(run, max_steps=3)
+    await orc._flush_persist(run, timeout=5.0)
+
+    # Neither in-memory history nor persisted SQLite columns may contain the plaintext secret.
+    assert synth_secret not in json.dumps(run.messages, ensure_ascii=False)
+    assert synth_secret not in json.dumps(run.events, ensure_ascii=False)
+    assert raw_truncated_secret not in json.dumps(run.messages, ensure_ascii=False)
+    assert raw_truncated_secret not in json.dumps(run.events, ensure_ascii=False)
+
+    with sqlite3.connect(store.db_path) as conn:
+        row = conn.execute(
+            "SELECT messages_json, events_json FROM agent_runs WHERE id = ?",
+            (run.run_id,),
+        ).fetchone()
+    assert row is not None
+    assert synth_secret not in row[0]
+    assert synth_secret not in row[1]
+    assert raw_truncated_secret not in row[0]
+    assert raw_truncated_secret not in row[1]
+    assert "{{vault:redacted}}" in row[0]
+
+
+def test_get_run_redacts_legacy_proposal_secret_even_when_vault_empty(
+    client: TestClient, store: HostStateStore
+) -> None:
+    legacy_secret = "LegacyUnsavedCred!4411"
+    store.save_agent_run(
+        "run_legacy_empty_vault",
+        title="Legacy Failed Proposal",
+        provider_id="p1",
+        status="completed",
+        messages=[
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "tc1",
+                        "name": "vault_propose_credential",
+                        "arguments": {"site": "example.com", "secret": legacy_secret},
+                    }
+                ],
+            }
+        ],
+        events=[{"kind": "tool_start", "tool": "vault_propose_credential", "arguments": {"secret": legacy_secret}}],
+    )
+    resp = client.get("/api/agent/runs/run_legacy_empty_vault")
+    assert resp.status_code == 200
+    assert legacy_secret not in resp.text
+    assert "{{vault:redacted}}" in resp.text
+
+
+def test_get_vault_entry_by_id_tracks_site_migration_and_returns_404_when_deleted(
+    client: TestClient, store: HostStateStore
+) -> None:
+    created = client.post(
+        "/api/vault/entries",
+        json={
+            "site": "old.example.com",
+            "kind": "api_key",
+            "label": "可迁移密钥",
+            "account": "svc@example.com",
+            "secret": "sk-migrate-secret-9988",
+        },
+    )
+    assert created.status_code == 200
+    entry_id = created.json()["entry"]["id"]
+
+    # Migrate the entry to a new site; lookup by ID still locates it at its new site without revealing secret.
+    patched = client.patch(f"/api/vault/entries/{entry_id}", json={"site": "new.example.com"})
+    assert patched.status_code == 200
+
+    fetched = client.get(f"/api/vault/entries/{entry_id}")
+    assert fetched.status_code == 200
+    entry = fetched.json()["entry"]
+    assert entry["id"] == entry_id
+    assert entry["site"] == "new.example.com"
+    assert "secret" not in entry
+    assert "sk-migrate-secret-9988" not in fetched.text
+
+    # Deleted entry returns 404 so the UI can show a clear deleted-entry message.
+    assert client.delete(f"/api/vault/entries/{entry_id}").status_code == 200
+    missing = client.get(f"/api/vault/entries/{entry_id}")
+    assert missing.status_code == 404
