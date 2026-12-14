@@ -35,6 +35,7 @@ from .maildesk_bridge import MaildeskScopedGateway
 from .rea_provisioner import ReaProvisioner
 from .state_db import PROJECT_ROOT, HostStateStore, redact_secret_values
 from .tls_policy import allow_domain
+from .yescaptcha import DEFAULT_API_BASE, YesCaptchaClient, YesCaptchaError, normalize_api_base
 
 # Hot updates run the app from an overlay code root (`JINGHONG_CODE_ROOT`, exported by
 # run-service.sh). Static assets must follow that root too, otherwise the Python side comes
@@ -313,6 +314,11 @@ class AppRollbackPayload(BaseModel):
     force: bool = False
 
 
+class YesCaptchaTestPayload(BaseModel):
+    api_base: str | None = None
+    client_key: str | None = None
+
+
 class BrowserStartPayload(BaseModel):
     session_id: str = ""
     run_id: str = ""
@@ -564,7 +570,47 @@ def create_workbench_app(data_dir: Path | None = None) -> FastAPI:
 
     @app.put("/api/system/settings")
     async def update_settings(patch: dict[str, Any]) -> dict[str, Any]:
-        return {"settings": store.update_settings(patch)}
+        try:
+            return {"settings": store.update_settings(patch)}
+        except (ValueError, YesCaptchaError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/system/yescaptcha/test")
+    async def yescaptcha_test(payload: YesCaptchaTestPayload | None = None) -> dict[str, Any]:
+        settings = store.get_settings()
+        try:
+            # Explicit `api_base` (including `""`) follows the exact same normalization rule as `PUT /api/system/settings`
+            # (`""` -> DEFAULT_API_BASE). Omitting `api_base` tests the currently stored endpoint.
+            if payload is not None and payload.api_base is not None:
+                target_base = normalize_api_base(payload.api_base)
+            else:
+                target_base = normalize_api_base(str(settings.get("yescaptcha_api_base") or DEFAULT_API_BASE))
+
+            supplied_key = (payload.client_key or "").strip() if payload and payload.client_key is not None else ""
+            if supplied_key:
+                raw_key = supplied_key
+            else:
+                stored_key = store.get_yescaptcha_client_key()
+                if not stored_key:
+                    if settings.get("yescaptcha_key_status") == "corrupted":
+                        raise YesCaptchaError(
+                            "已保存的 YesCaptcha 密钥无法解密（主密钥可能已变更），请先清除或重新填写 clientKey"
+                        )
+                    raise YesCaptchaError("尚未配置 YesCaptcha clientKey")
+                bound_base = store.get_yescaptcha_key_api_base()
+                if bound_base and target_base != bound_base:
+                    raise YesCaptchaError(
+                        "已保存的 clientKey 仅绑定原服务地址；测试其他 API Base 时请单独输入 clientKey"
+                    )
+                raw_key = stored_key
+
+            client = YesCaptchaClient(
+                client_key=raw_key,
+                api_base=target_base,
+            )
+            return await client.get_balance()
+        except (ValueError, YesCaptchaError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/system/docker/up")
     async def docker_up(build: bool = False) -> dict[str, Any]:

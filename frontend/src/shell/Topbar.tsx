@@ -22,6 +22,7 @@ const BROWSER_TOOLS = new Set([
   "browser_wait_for_human",
   "vision_solve_captcha",
   "captcha_driver",
+  "captcha_solve_external",
 ]);
 
 const PULSE: Record<string, { cls: string; label: string; animate: boolean }> = {

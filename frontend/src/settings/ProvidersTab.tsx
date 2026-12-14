@@ -8,13 +8,17 @@ import { toast } from "@/stores/toast";
 import {
   fetchModels,
   loadProviders,
+  loadSystemSettings,
   removeProvider,
   saveProvider,
+  saveSystemSettings,
   setDefaultProvider,
   testProvider,
+  testYesCaptcha,
   type ProviderInput,
   type ProviderModel,
   type ProviderRow,
+  type SystemSettings,
 } from "./settingsApi";
 
 const PROTOCOLS = [
@@ -52,6 +56,15 @@ export function ProvidersTab() {
   const manualMaxTokens = useRef(false);
   const [testingId, setTestingId] = useState("");
   const [switchingDefault, setSwitchingDefault] = useState(false);
+  const [ycSettings, setYcSettings] = useState<SystemSettings>({});
+  const [ycBase, setYcBase] = useState("");
+  const [ycKey, setYcKey] = useState("");
+  const [ycLoading, setYcLoading] = useState(true);
+  const [ycLoadError, setYcLoadError] = useState(false);
+  const [ycSaving, setYcSaving] = useState(false);
+  const [ycTesting, setYcTesting] = useState(false);
+  const ycBaseDirty = useRef(false);
+  const ycLoadReq = useRef(0);
   const { confirm, confirmNode } = useConfirm();
   const resetModels = useCallback(() => {
     modelRequest.current += 1;
@@ -80,6 +93,82 @@ export function ProvidersTab() {
   useEffect(() => {
     void load();
   }, [load]);
+
+  const loadYesCaptcha = useCallback(async () => {
+    const reqId = ++ycLoadReq.current;
+    setYcLoading(true);
+    setYcLoadError(false);
+    try {
+      const settings = await loadSystemSettings();
+      if (ycLoadReq.current !== reqId) return;
+      setYcSettings(settings);
+      if (!ycBaseDirty.current) {
+        setYcBase(String(settings.yescaptcha_api_base ?? ""));
+      }
+    } catch {
+      if (ycLoadReq.current !== reqId) return;
+      // Keep the YesCaptcha form locked on load failure so an empty input cannot overwrite a saved custom URL.
+      setYcLoadError(true);
+    } finally {
+      if (ycLoadReq.current === reqId) setYcLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadYesCaptcha();
+    return () => {
+      ycLoadReq.current += 1;
+    };
+  }, [loadYesCaptcha]);
+
+  const ycUnreadable =
+    ycSettings.yescaptcha_key_status === "corrupted" || Boolean(ycSettings.yescaptcha_key_unreadable);
+  const ycMismatch = ycSettings.yescaptcha_key_status === "base_mismatch";
+  const ycReady = !ycLoading && !ycLoadError;
+
+  async function saveYesCaptcha(clear = false) {
+    if (!ycReady) return;
+    setYcSaving(true);
+    try {
+      const res = await saveSystemSettings(
+        clear
+          ? { clear_yescaptcha_client_key: true }
+          : {
+              yescaptcha_api_base: ycBase.trim(),
+              ...(ycKey.trim() ? { yescaptcha_client_key: ycKey.trim() } : {}),
+            }
+      );
+      ycBaseDirty.current = false;
+      setYcSettings(res.settings ?? {});
+      setYcBase(String(res.settings?.yescaptcha_api_base ?? ""));
+      setYcKey("");
+      toast(clear ? tr("已清除 YesCaptcha 密钥") : tr("已保存 YesCaptcha 配置"));
+    } catch (err) {
+      toast(err instanceof Error ? err.message : tr("保存失败"), true);
+    } finally {
+      setYcSaving(false);
+    }
+  }
+
+  async function runYesCaptchaTest() {
+    if (!ycReady) return;
+    setYcTesting(true);
+    try {
+      const res = await testYesCaptcha({
+        api_base: ycBase.trim(),
+        ...(ycKey.trim() ? { client_key: ycKey.trim() } : {}),
+      });
+      toast(
+        res.balance === undefined || res.balance === null
+          ? tr("YesCaptcha 连通正常")
+          : tr("YesCaptcha 连通正常 · 余额 {0}", String(res.balance))
+      );
+    } catch (err) {
+      toast(err instanceof Error ? err.message : tr("连通性测试失败"), true);
+    } finally {
+      setYcTesting(false);
+    }
+  }
 
   function openCreate() {
     manualMaxTokens.current = false;
@@ -360,6 +449,101 @@ export function ProvidersTab() {
         </table>
         <div className="border-t border-line px-2.5 py-2 text-[9.5px] text-tx3">
           {tr("请求不携带 temperature；max_tokens 由每个供应商单独配置。视觉辅助模型仅在验证码或 DOM 无法定位时调用。")}
+        </div>
+      </Panel>
+
+      <Panel
+        title="YesCaptcha"
+        extra={
+          <span className="flex items-center gap-1.5">
+            {ycLoadError ? (
+              <Button size="sm" onClick={() => void loadYesCaptcha()} disabled={ycLoading}>
+                {tr("重新加载")}
+              </Button>
+            ) : (
+              <>
+                <Button
+                  size="sm"
+                  onClick={() => void runYesCaptchaTest()}
+                  disabled={!ycReady || ycTesting || (!ycSettings.has_yescaptcha_key && !ycKey.trim())}
+                >
+                  <Gauge size={12} strokeWidth={1.7} className={ycTesting ? "animate-pulse" : undefined} />
+                  {tr("测试连通性")}
+                </Button>
+                <Button size="sm" variant="primary" onClick={() => void saveYesCaptcha()} disabled={!ycReady || ycSaving}>
+                  {ycSaving ? tr("保存中…") : tr("保存")}
+                </Button>
+              </>
+            )}
+          </span>
+        }
+      >
+        <div className="flex flex-col gap-2 px-2.5 py-2.5">
+          <p className="text-[10px] leading-relaxed text-tx3">
+            {tr("外部验证码求解服务。仅在本地驱动与视觉模型都失败时作为兜底，token 注入后仍以站点自身校验为准。密钥只保存在本机密文中。")}
+          </p>
+          <div className="grid gap-2 sm:grid-cols-2">
+            <label className="flex min-w-0 flex-col gap-1 text-[10px] text-tx3">
+              API Base
+              <Input
+                value={ycBase}
+                disabled={!ycReady || ycSaving}
+                onChange={(event) => {
+                  ycBaseDirty.current = true;
+                  setYcBase(event.target.value);
+                }}
+                placeholder={ycLoading ? tr("正在读取配置…") : "https://api.yescaptcha.com"}
+                className="font-mono"
+              />
+            </label>
+            <label className="flex min-w-0 flex-col gap-1 text-[10px] text-tx3">
+              clientKey
+              <Input
+                type="password"
+                autoComplete="new-password"
+                value={ycKey}
+                disabled={!ycReady || ycSaving}
+                onChange={(event) => setYcKey(event.target.value)}
+                placeholder={
+                  ycLoading
+                    ? tr("正在读取配置…")
+                    : ycUnreadable
+                      ? tr("原密钥无法解密，请重新填写或清除")
+                      : ycMismatch
+                        ? tr("原密钥仅绑定原地址，请重新填写或清除")
+                        : ycSettings.has_yescaptcha_key
+                          ? ycSettings.masked_yescaptcha_key || tr("已保存，留空不修改")
+                          : tr("填写 YesCaptcha clientKey")
+                }
+              />
+            </label>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {ycLoading ? (
+              <Pill tone="idle">{tr("正在读取配置…")}</Pill>
+            ) : ycLoadError ? (
+              <Pill tone="err">{tr("读取配置失败，请重试")}</Pill>
+            ) : ycUnreadable ? (
+              <Pill tone="err">{tr("已保存但无法解密")}</Pill>
+            ) : ycMismatch ? (
+              <Pill tone="warn">{tr("密钥与当前地址不匹配")}</Pill>
+            ) : (
+              <Pill tone={ycSettings.has_yescaptcha_key ? "ok" : "warn"}>
+                {ycSettings.has_yescaptcha_key ? tr("已配置密钥") : tr("缺少密钥")}
+              </Pill>
+            )}
+            {ycReady && (ycSettings.has_yescaptcha_key || ycUnreadable || ycMismatch) && (
+              <Button size="sm" onClick={() => void saveYesCaptcha(true)} disabled={ycSaving}>
+                <Trash2 size={12} strokeWidth={1.7} />
+                {tr("清除密钥")}
+              </Button>
+            )}
+            {ycReady && ycMismatch && ycSettings.yescaptcha_key_bound_base && (
+              <span className="text-[10px] text-tx3">
+                {tr("原密钥绑定于 {0}，请恢复原地址、重新填写密钥或清除", ycSettings.yescaptcha_key_bound_base)}
+              </span>
+            )}
+          </div>
         </div>
       </Panel>
 

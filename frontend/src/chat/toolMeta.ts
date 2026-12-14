@@ -20,6 +20,7 @@ const META: Record<string, ToolMeta> = {
   browser_wait_for_human: { glyph: "✋", get label() { return tr("等待人工"); } },
   vision_solve_captcha: { glyph: "◎", get label() { return tr("视觉识别验证码"); } },
   captcha_driver: { glyph: "⌘", get label() { return tr("验证码驱动"); } },
+  captcha_solve_external: { glyph: "❖", get label() { return tr("外部验证码服务"); } },
   mail_lease_address: { glyph: "✉", get label() { return tr("租用邮箱"); } },
   mail_wait_verification: { glyph: "🔑", get label() { return tr("等待验证码"); } },
   vault_propose_credential: { glyph: "⛁", get label() { return tr("提交凭据提案"); } },
@@ -141,6 +142,9 @@ export function describeTool(name: string, rawArgs: unknown): string {
     }
     case "vision_solve_captcha":
       target = str(a.kind ?? a.captcha ?? tr("图像验证"));
+      break;
+    case "captcha_solve_external":
+      target = [str(a.kind), str(a.website_url)].filter(Boolean).join(" · ") || tr("外部验证");
       break;
     case "vault_propose_credential":
       target = str(a.site);

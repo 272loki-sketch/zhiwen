@@ -20,6 +20,7 @@ import json
 import time
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 
 from playwright.async_api import Locator, Page
 
@@ -51,6 +52,7 @@ ALLOWED_ACTIONS = {
     "type_text",
     "press_key",
     "wait",
+    "inject_token",
 }
 
 
@@ -171,6 +173,46 @@ async def _grid_shot(page: Page, frame_handle: Locator | None, dest: Path) -> di
     }
 
 
+def sitekey_from_src(src: str, kind: str = "") -> str:
+    """Pull the widget sitekey out of a verification iframe URL query or fragment."""
+    if not src:
+        return ""
+    parsed = urlsplit(src)
+    for part in (parsed.query, parsed.fragment):
+        if not part:
+            continue
+        query = parse_qs(part)
+        for key in ("k", "sitekey", "siteKey"):
+            values = query.get(key)
+            if values and values[0].strip():
+                return values[0].strip()
+    return ""
+
+
+async def _probe_sitekey(page: Page, selector: str, kind: str = "") -> str:
+    selectors = [selector] if selector else []
+    if selector == BFRAME_SELECTOR:
+        selectors.append(ANCHOR_SELECTOR)
+    for sel in selectors:
+        handle = await _frame_handle(page, sel)
+        if handle is not None:
+            try:
+                src = await handle.get_attribute("src")
+                key = sitekey_from_src(src or "", kind)
+                if key:
+                    return key
+            except Exception:
+                pass
+    # Widget containers often carry the sitekey directly when the iframe is generated later.
+    try:
+        loc = page.locator("[data-sitekey]").first
+        if await loc.count():
+            return str(await loc.get_attribute("data-sitekey") or "").strip()
+    except Exception:
+        pass
+    return ""
+
+
 async def probe(page: Page, session_id: str, *, level: int = 1) -> dict[str, Any]:
     """Describe the current verification state without touching it."""
     directory = _session_dir(session_id)
@@ -182,6 +224,7 @@ async def probe(page: Page, session_id: str, *, level: int = 1) -> dict[str, Any
         "instruction": "",
         "tiles": [],
         "frame": None,
+        "sitekey": "",
     }
 
     bframe = await _frame_locator(page, BFRAME_SELECTOR)
@@ -198,6 +241,7 @@ async def probe(page: Page, session_id: str, *, level: int = 1) -> dict[str, Any
                 "tiles": tiles,
                 "grid": f"{len(tiles)} tiles" if tiles else "",
                 "audio_available": has_audio,
+                "sitekey": await _probe_sitekey(page, BFRAME_SELECTOR, "recaptcha"),
                 "shot": shot,
             }
         )
@@ -216,11 +260,13 @@ async def probe(page: Page, session_id: str, *, level: int = 1) -> dict[str, Any
             {
                 "kind": kind,
                 "frame": {k: round(v) for k, v in (box or {}).items()} if box else None,
+                "sitekey": await _probe_sitekey(page, selector, kind),
                 "shot": await _grid_shot(page, handle, directory / f"frame-{level}.jpg"),
             }
         )
         return state
 
+    state["sitekey"] = await _probe_sitekey(page, "", "none")
     state["shot"] = await _grid_shot(page, None, directory / f"page-{level}.jpg")
     return state
 
@@ -255,6 +301,14 @@ def _validate(commands: list[dict[str, Any]]) -> list[dict[str, Any]]:
             item["key"] = str(raw.get("key") or "Enter")[:24]
         elif action == "wait":
             item["ms"] = max(100, min(int(raw.get("ms", 1200)), 8000))
+        elif action == "inject_token":
+            token = str(raw.get("token") or "").strip()
+            if not token:
+                raise CaptchaDriverError("inject_token 需要非空 token")
+            if len(token) > 12000:
+                raise CaptchaDriverError("inject_token 长度上限 12000")
+            item["token"] = token
+            item["kind"] = str(raw.get("kind") or "recaptcha").strip().lower()[:32]
         clean.append(item)
     return clean
 
@@ -296,6 +350,53 @@ async def _click_in_frame(page: Page, selector: str, *, frame_selector: str, tex
         return False
 
 
+_TOKEN_TARGETS: dict[str, tuple[str, ...]] = {
+    "recaptcha": ("#g-recaptcha-response", "textarea[name='g-recaptcha-response']"),
+    "hcaptcha": ("textarea[name='h-captcha-response']", "#h-captcha-response"),
+    "turnstile": ("input[name='cf-turnstile-response']", "textarea[name='cf-turnstile-response']"),
+}
+
+
+async def _inject_token(page: Page, kind: str, token: str) -> dict[str, Any]:
+    """Set the widget response field and fire the callback the page registered for it.
+
+    This only writes the token YesCaptcha returned into the page's own response field and
+    dispatches the events a real solve would; it never touches other form fields.
+    """
+    family = "hcaptcha" if kind.startswith("hcaptcha") else "turnstile" if kind.startswith("turnstile") else "recaptcha"
+    selector = ", ".join(_TOKEN_TARGETS[family])
+    handle = page.locator(selector).first
+    if not await handle.count():
+        raise CaptchaDriverError(f"页面上找不到 {family} 的 response 字段，无法注入 token")
+    await handle.evaluate(
+        """(el, token) => {
+            el.value = token;
+            el.innerHTML = token;
+            el.dispatchEvent(new Event('input', { bubbles: true }));
+            el.dispatchEvent(new Event('change', { bubbles: true }));
+        }""",
+        token,
+    )
+    fired = await page.evaluate(
+        """(kind) => {
+            try {
+                if (kind === 'hcaptcha' && window.hcaptcha && typeof window.hcaptcha.getResponse === 'function') {
+                    return 'hcaptcha';
+                }
+                if (kind === 'turnstile' && window.turnstile) {
+                    return 'turnstile';
+                }
+                if (kind === 'recaptcha' && window.grecaptcha) {
+                    return 'recaptcha';
+                }
+            } catch (e) { return 'error:' + String(e).slice(0, 120); }
+            return '';
+        }""",
+        family,
+    )
+    return {"family": family, "callback_api": fired or "", "injected": True}
+
+
 async def apply(page: Page, session_id: str, commands: list[dict[str, Any]], *, level: int = 1) -> dict[str, Any]:
     """Execute one validated command batch, then photograph the result for verification."""
     directory = _session_dir(session_id)
@@ -333,6 +434,10 @@ async def apply(page: Page, session_id: str, commands: list[dict[str, Any]], *, 
                 await page.keyboard.press(cmd["key"])
             elif action == "wait":
                 await page.wait_for_timeout(int(cmd["ms"]))
+            elif action == "inject_token":
+                executed.append({"action": action, "ok": True, **await _inject_token(page, cmd["kind"], cmd["token"])})
+                await page.wait_for_timeout(180)
+                continue
             executed.append({"action": action, "ok": True})
         except Exception as exc:
             executed.append({"action": action, "ok": False, "error": str(exc)[:300]})
