@@ -258,7 +258,7 @@ def test_vault_handle_blocked_in_python_and_sandbox_fs_and_outputs_redacted(tmp_
         orch.docker_mgr.sandbox_rpc.assert_not_called()
 
         # sandbox_fs keeps opaque handle literal, never writing plaintext to disk.
-        await orch._execute_tool(run, "sandbox_fs", {"action": "write", "path": "note.md", "content": f"ref={handle}"})
+        await orch._execute_tool(run, "sandbox_fs", {"action": "write", "path": "note.json", "content": f"ref={handle}"})
         fs_body = orch.docker_mgr.sandbox_rpc.call_args.kwargs["json_body"]
         assert SECRET not in fs_body["content"]
         assert handle in fs_body["content"]

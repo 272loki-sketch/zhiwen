@@ -22,7 +22,11 @@ from .desktop import configure_browser_desktop
 from .log_utils import log_exception
 from .path_guard import (
     SANDBOX_ROOT,
+    SESSION_KEY_SEP,
     SandboxBoundaryError,
+    cleanup_intermediate_dirs,
+    normalize_session_key,
+    parse_session_key,
     purge_task_dirs,
     resolve_output_path,
     resolve_sandbox_path,
@@ -36,13 +40,19 @@ INTERNAL_TOKEN = os.environ.get("WORKBENCH_INTERNAL_TOKEN", "autowb-local-dev-to
 camoufox_pool = CamoufoxSessionPool()
 protocol_pool = ProtocolHttpSessionPool()
 rea_client = ReaMcpClient()
-_active_action_tasks: dict[asyncio.Task[Any], str] = {}
+_active_action_tasks: dict[asyncio.Task[Any], tuple[str, str]] = {}
 
 
-async def _run_cancellable(coro: Any, *, session_id: str = "") -> Any:
-    """Track an in-flight sandbox action task tagged by session_id so POST /abort can scope cancellation."""
+async def _run_cancellable(coro: Any, *, session_id: str = "", run_id: str = "") -> Any:
+    """Track an in-flight sandbox action task tagged by `(session_key, exact_run_id)` for scoped cancellation."""
+    norm_sid = normalize_session_key(session_id) if (session_id or "").strip() else ""
+    owner_run = (
+        normalize_session_id(run_id)
+        if (run_id or "").strip()
+        else (parse_session_key(norm_sid)[0] if norm_sid else "")
+    )
     task = asyncio.create_task(coro)
-    _active_action_tasks[task] = (session_id or "").strip()
+    _active_action_tasks[task] = (norm_sid, owner_run)
     try:
         return await task
     except asyncio.CancelledError as exc:
@@ -71,6 +81,8 @@ app = FastAPI(title="jinghong Air-Gapped Sandbox Runtime", lifespan=lifespan)
 
 class BrowserStartRequest(BaseModel):
     session_id: str = ""
+    run_id: str = ""
+    browser_id: str = ""
     proxy_url: str = ""
     geo_profile: dict[str, Any] = Field(default_factory=dict)
     capture_id: str = ""
@@ -79,6 +91,7 @@ class BrowserStartRequest(BaseModel):
 
 class BrowserSessionRequest(BaseModel):
     session_id: str = ""
+    run_id: str = ""
     include_children: bool = False
 
 
@@ -140,11 +153,15 @@ class FsWriteRequest(BaseModel):
     path: str
     content: str
     session_id: str = ""
+    run_id: str = ""
+    browser_id: str = ""
     persist: bool = False
 
 
 class ExecPythonRequest(BaseModel):
     session_id: str = ""
+    run_id: str = ""
+    browser_id: str = ""
     code: str = ""
     script_path: str = ""
     args: list[str] = Field(default_factory=list)
@@ -154,6 +171,8 @@ class ExecPythonRequest(BaseModel):
 
 class ProtocolHttpRequest(BaseModel):
     session_id: str = ""
+    run_id: str = ""
+    browser_id: str = ""
     method: str = "GET"
     url: str
     headers: dict[str, str] = Field(default_factory=dict)
@@ -287,21 +306,36 @@ async def vnc_websockify_bridge(ws: WebSocket) -> None:
 
 @app.post("/abort", dependencies=[Depends(verify_token)])
 async def abort_inflight_actions(req: AbortRequest | None = None) -> dict[str, Any]:
-    """Synchronously abort in-flight browser, REA, and Python script actions (scoped by session_id/run_id and its child browser_ids)."""
-    raw_sid = ((req.session_id or req.run_id) if req else "").strip()
-    norm_sid = normalize_session_id(raw_sid) if raw_sid else ""
-    tasks = [
-        t
-        for t, task_sid in list(_active_action_tasks.items())
-        if not raw_sid or (task_sid and session_matches_scope(task_sid, norm_sid))
-    ]
+    """Synchronously abort in-flight browser, REA, and Python actions scoped by exact `run_id` or `session_id`."""
+    raw_run = (req.run_id if req else "").strip()
+    raw_sid = (req.session_id if req else "").strip()
+    sid_has_browser = SESSION_KEY_SEP in raw_sid
+    target_run = normalize_session_id(raw_run) if raw_run else ""
+    target_sid = normalize_session_key(raw_sid) if raw_sid else ""
+    scope_run = normalize_session_id(raw_sid) if (raw_sid and not sid_has_browser) else ""
+    tasks: list[asyncio.Task[Any]] = []
+    for t, (task_sid, task_run) in list(_active_action_tasks.items()):
+        if not target_run and not target_sid:
+            tasks.append(t)
+        elif target_run and (task_run == target_run or (task_sid and session_matches_scope(task_sid, target_run))):
+            tasks.append(t)
+        elif target_sid and (
+            (task_sid == target_sid)
+            if sid_has_browser
+            else (task_run == scope_run or (task_sid and session_matches_scope(task_sid, scope_run)))
+        ):
+            tasks.append(t)
     for t in tasks:
         if not t.done():
             t.cancel()
-    killed_python = await abort_active_python_procs(session_id=norm_sid)
+    killed_python = await abort_active_python_procs(session_id=raw_sid, run_id=target_run)
     # Only reset global REA subprocesses if abort is global or this session had a cancelled task
-    rea_aborted = await rea_client.abort_active() if (not raw_sid or len(tasks) > 0) else {"killed_env_procs": 0, "reset_mcp": False}
-    browser_stopped = await camoufox_pool.abort_inflight_navigation(session_id=norm_sid)
+    rea_aborted = (
+        await rea_client.abort_active()
+        if (not target_run and not target_sid) or len(tasks) > 0
+        else {"killed_env_procs": 0, "reset_mcp": False}
+    )
+    browser_stopped = await camoufox_pool.abort_inflight_navigation(session_id=raw_sid, run_id=target_run)
     if tasks:
         try:
             await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), timeout=2.5)
@@ -309,7 +343,7 @@ async def abort_inflight_actions(req: AbortRequest | None = None) -> dict[str, A
             pass
     return {
         "ok": True,
-        "session_id": norm_sid or "all",
+        "session_id": target_run or target_sid or "all",
         "cancelled_tasks": len(tasks),
         "killed_python": killed_python,
         "rea_aborted": rea_aborted,
@@ -330,17 +364,23 @@ async def browser_status(session_id: str = "") -> dict[str, Any]:
 
 @app.post("/browser/start", dependencies=[Depends(verify_token)])
 async def browser_start(req: BrowserStartRequest) -> dict[str, Any]:
-    sid = normalize_session_id(req.session_id)
+    sid = normalize_session_key(req.session_id)
+    parsed_run, parsed_bid = parse_session_key(sid)
+    task_id = normalize_session_id(req.run_id) if (req.run_id or "").strip() else parsed_run
+    eff_browser = (req.browser_id or "").strip() or ("" if parsed_bid == "default" else parsed_bid)
     try:
-        mgr = await camoufox_pool.get_or_create(sid)
+        mgr = await camoufox_pool.get_or_create(sid, run_id=task_id, browser_id=eff_browser)
         return await _run_cancellable(
             mgr.start_or_reset_session(
                 proxy_url=req.proxy_url,
                 geo_profile=req.geo_profile,
                 capture_id=req.capture_id,
                 block_heavy_media=req.block_heavy_media,
+                task_id=task_id,
+                browser_id=eff_browser,
             ),
             session_id=sid,
+            run_id=task_id,
         )
     except HTTPException:
         raise
@@ -350,10 +390,11 @@ async def browser_start(req: BrowserStartRequest) -> dict[str, Any]:
 
 @app.post("/browser/close", dependencies=[Depends(verify_token)])
 async def browser_close(req: BrowserSessionRequest | None = None) -> dict[str, Any]:
-    sid = normalize_session_id(req.session_id if req else "")
+    sid = normalize_session_key(req.session_id if req else "")
+    run_id = (req.run_id if req else "").strip()
     include_children = bool(req.include_children) if req else False
-    closed_keys = await camoufox_pool.close_session(sid, include_children=include_children)
-    cleared_jars = protocol_pool.clear_session(sid, include_children=include_children)
+    closed_keys = await camoufox_pool.close_session(sid, run_id=run_id, include_children=include_children)
+    cleared_jars = protocol_pool.clear_session(sid, run_id=run_id, include_children=include_children)
     return {
         "closed": bool(closed_keys or cleared_jars),
         "closed_sessions": closed_keys,
@@ -365,11 +406,16 @@ async def browser_close(req: BrowserSessionRequest | None = None) -> dict[str, A
 # --- Protocol-First HTTP Probing & Asset Fetching ---
 @app.post("/protocol/request", dependencies=[Depends(verify_token)])
 async def protocol_request(req: ProtocolHttpRequest) -> dict[str, Any]:
-    sid = normalize_session_id(req.session_id)
+    sid = normalize_session_key(req.session_id)
+    parsed_run, parsed_bid = parse_session_key(sid)
+    task_id = normalize_session_id(req.run_id) if (req.run_id or "").strip() else parsed_run
+    eff_browser = (req.browser_id or "").strip() or ("" if parsed_bid == "default" else parsed_bid)
     try:
         return await _run_cancellable(
             protocol_pool.request(
                 session_id=sid,
+                task_id=task_id,
+                browser_id=eff_browser,
                 method=req.method,
                 url=req.url,
                 headers=req.headers or None,
@@ -384,6 +430,7 @@ async def protocol_request(req: ProtocolHttpRequest) -> dict[str, Any]:
                 timeout_sec=req.timeout_sec,
             ),
             session_id=sid,
+            run_id=task_id,
         )
     except HTTPException:
         raise
@@ -397,10 +444,11 @@ async def protocol_request(req: ProtocolHttpRequest) -> dict[str, Any]:
 
 @app.post("/browser/goto", dependencies=[Depends(verify_token)])
 async def browser_goto(req: BrowserGotoRequest) -> dict[str, Any]:
-    sid = normalize_session_id(req.session_id)
+    sid = normalize_session_key(req.session_id)
+    run_id, _ = parse_session_key(sid)
     try:
         mgr = await camoufox_pool.get_or_create(sid)
-        return await _run_cancellable(mgr.goto(req.url, wait_until=req.wait_until), session_id=sid)
+        return await _run_cancellable(mgr.goto(req.url, wait_until=req.wait_until), session_id=sid, run_id=run_id)
     except HTTPException:
         raise
     except Exception as exc:
@@ -409,10 +457,11 @@ async def browser_goto(req: BrowserGotoRequest) -> dict[str, Any]:
 
 @app.get("/browser/snapshot", dependencies=[Depends(verify_token)])
 async def browser_snapshot(session_id: str = "") -> dict[str, Any]:
-    sid = normalize_session_id(session_id)
+    sid = normalize_session_key(session_id)
+    run_id, _ = parse_session_key(sid)
     try:
         mgr = await camoufox_pool.get_or_create(sid)
-        return await _run_cancellable(mgr.snapshot(), session_id=sid)
+        return await _run_cancellable(mgr.snapshot(), session_id=sid, run_id=run_id)
     except HTTPException:
         raise
     except Exception as exc:
@@ -423,11 +472,12 @@ async def browser_snapshot(session_id: str = "") -> dict[str, Any]:
 async def browser_screenshot(
     session_id: str = "", full_page: bool = False, quality: int = 72
 ) -> dict[str, Any]:
-    sid = normalize_session_id(session_id)
+    sid = normalize_session_key(session_id)
+    run_id, _ = parse_session_key(sid)
     try:
         mgr = await camoufox_pool.get_or_create(sid)
         return await _run_cancellable(
-            mgr.screenshot(full_page=full_page, quality=quality), session_id=sid
+            mgr.screenshot(full_page=full_page, quality=quality), session_id=sid, run_id=run_id
         )
     except HTTPException:
         raise
@@ -443,14 +493,17 @@ async def browser_captcha_driver(req: BrowserCaptchaDriverRequest) -> dict[str, 
     `apply` runs one whitelisted command batch from the request body or from the
     per-session commands.json, then re-probes so the caller can verify the result.
     """
-    sid = normalize_session_id(req.session_id)
+    sid = normalize_session_key(req.session_id)
+    run_id, _ = parse_session_key(sid)
     action = (req.action or "probe").strip().lower()
     try:
         mgr = await camoufox_pool.get_or_create(sid)
         page = await mgr._require_page()
         if action == "probe":
             return await _run_cancellable(
-                captcha_frame_driver.probe(page, sid, level=max(1, req.level)), session_id=sid
+                captcha_frame_driver.probe(page, sid, level=max(1, req.level)),
+                session_id=sid,
+                run_id=run_id,
             )
         if action == "read_commands":
             commands = await captcha_frame_driver.read_commands(sid)
@@ -460,6 +513,7 @@ async def browser_captcha_driver(req: BrowserCaptchaDriverRequest) -> dict[str, 
             return await _run_cancellable(
                 captcha_frame_driver.apply(page, sid, commands, level=max(1, req.level)),
                 session_id=sid,
+                run_id=run_id,
             )
         raise HTTPException(status_code=400, detail=f"未知动作: {action}")
     except HTTPException:
@@ -472,10 +526,11 @@ async def browser_captcha_driver(req: BrowserCaptchaDriverRequest) -> dict[str, 
 
 @app.post("/browser/click", dependencies=[Depends(verify_token)])
 async def browser_click(req: BrowserClickRequest) -> dict[str, Any]:
-    sid = normalize_session_id(req.session_id)
+    sid = normalize_session_key(req.session_id)
+    run_id, _ = parse_session_key(sid)
     try:
         mgr = await camoufox_pool.get_or_create(sid)
-        return await _run_cancellable(mgr.click(req.target), session_id=sid)
+        return await _run_cancellable(mgr.click(req.target), session_id=sid, run_id=run_id)
     except HTTPException:
         raise
     except Exception as exc:
@@ -484,7 +539,8 @@ async def browser_click(req: BrowserClickRequest) -> dict[str, Any]:
 
 @app.post("/browser/type", dependencies=[Depends(verify_token)])
 async def browser_type(req: BrowserTypeRequest) -> dict[str, Any]:
-    sid = normalize_session_id(req.session_id)
+    sid = normalize_session_key(req.session_id)
+    run_id, _ = parse_session_key(sid)
     try:
         mgr = await camoufox_pool.get_or_create(sid)
         return await _run_cancellable(
@@ -496,6 +552,7 @@ async def browser_type(req: BrowserTypeRequest) -> dict[str, Any]:
                 press_enter=req.press_enter,
             ),
             session_id=sid,
+            run_id=run_id,
         )
     except HTTPException:
         raise
@@ -505,10 +562,11 @@ async def browser_type(req: BrowserTypeRequest) -> dict[str, Any]:
 
 @app.post("/browser/press", dependencies=[Depends(verify_token)])
 async def browser_press(req: BrowserKeyRequest) -> dict[str, Any]:
-    sid = normalize_session_id(req.session_id)
+    sid = normalize_session_key(req.session_id)
+    run_id, _ = parse_session_key(sid)
     try:
         mgr = await camoufox_pool.get_or_create(sid)
-        return await _run_cancellable(mgr.press_key(req.key), session_id=sid)
+        return await _run_cancellable(mgr.press_key(req.key), session_id=sid, run_id=run_id)
     except HTTPException:
         raise
     except Exception as exc:
@@ -517,10 +575,11 @@ async def browser_press(req: BrowserKeyRequest) -> dict[str, Any]:
 
 @app.post("/browser/scroll", dependencies=[Depends(verify_token)])
 async def browser_scroll(req: BrowserScrollRequest) -> dict[str, Any]:
-    sid = normalize_session_id(req.session_id)
+    sid = normalize_session_key(req.session_id)
+    run_id, _ = parse_session_key(sid)
     try:
         mgr = await camoufox_pool.get_or_create(sid)
-        return await _run_cancellable(mgr.scroll(req.delta_y), session_id=sid)
+        return await _run_cancellable(mgr.scroll(req.delta_y), session_id=sid, run_id=run_id)
     except HTTPException:
         raise
     except Exception as exc:
@@ -529,12 +588,13 @@ async def browser_scroll(req: BrowserScrollRequest) -> dict[str, Any]:
 
 @app.post("/browser/export-artifacts", dependencies=[Depends(verify_token)])
 async def browser_export_artifacts(req: BrowserSessionRequest | None = None, session_id: str = "") -> dict[str, Any]:
-    sid = normalize_session_id((req.session_id if req and req.session_id else session_id))
+    sid = normalize_session_key((req.session_id if req and req.session_id else session_id))
+    run_id, _ = parse_session_key(sid)
     try:
         mgr = camoufox_pool.get_existing(sid)
         if mgr is None:
             raise RuntimeError(f"No active Camoufox collector session for '{sid}'")
-        return await _run_cancellable(mgr.export_artifacts(), session_id=sid)
+        return await _run_cancellable(mgr.export_artifacts(), session_id=sid, run_id=run_id)
     except HTTPException:
         raise
     except Exception as exc:
@@ -544,10 +604,13 @@ async def browser_export_artifacts(req: BrowserSessionRequest | None = None, ses
 # --- REA Reverse Engineering Endpoints ---
 @app.post("/rea/call", dependencies=[Depends(verify_token)])
 async def rea_call(req: ReaCallRequest) -> dict[str, Any]:
+    sid = normalize_session_key(req.session_id) if req.session_id else ""
+    run_id = parse_session_key(sid)[0] if sid else ""
     try:
         return await _run_cancellable(
             rea_client.call_tool(req.tool_name, req.arguments),
-            session_id=normalize_session_id(req.session_id) if req.session_id else "",
+            session_id=sid,
+            run_id=run_id,
         )
     except HTTPException:
         raise
@@ -561,10 +624,13 @@ async def rea_call(req: ReaCallRequest) -> dict[str, Any]:
 
 @app.post("/rea/environment-build", dependencies=[Depends(verify_token)])
 async def rea_env_build(req: ReaEnvBuildRequest) -> dict[str, Any]:
+    sid = normalize_session_key(req.session_id) if req.session_id else ""
+    run_id = parse_session_key(sid)[0] if sid else ""
     try:
         return await _run_cancellable(
             rea_client.build_environment_from_har(req.har_path, req.output_dir),
-            session_id=normalize_session_id(req.session_id) if req.session_id else "",
+            session_id=sid,
+            run_id=run_id,
         )
     except HTTPException:
         raise
@@ -610,11 +676,16 @@ async def fs_list(path: str = "") -> dict[str, Any]:
 
 
 @app.get("/fs/read", dependencies=[Depends(verify_token)])
-async def fs_read(path: str, max_bytes: int = 131072, session_id: str = "") -> dict[str, Any]:
+async def fs_read(
+    path: str, max_bytes: int = 131072, session_id: str = "", run_id: str = "", browser_id: str = ""
+) -> dict[str, Any]:
+    parsed_run, parsed_bid = parse_session_key(session_id) if (session_id or "").strip() else ("", "")
+    task_id = (run_id or parsed_run).strip()
+    eff_browser = (browser_id or "").strip() or ("" if parsed_bid in {"", "default"} else parsed_bid)
     try:
         target = (
-            resolve_task_path(path, session_id)
-            if session_id.strip()
+            resolve_task_path(path, task_id, browser_id=eff_browser)
+            if task_id
             else resolve_sandbox_path(path, allow_root=False)
         )
     except SandboxBoundaryError as exc:
@@ -635,9 +706,23 @@ class TaskPurgeRequest(BaseModel):
     session_id: str
 
 
+class IntermediateCleanupRequest(BaseModel):
+    session_id: str
+
+
+@app.post("/fs/cleanup_intermediate", dependencies=[Depends(verify_token)])
+async def fs_cleanup_intermediate(req: IntermediateCleanupRequest) -> dict[str, Any]:
+    """Remove only intermediate folders (`tmp` and `artifacts`) after task completion; never touches `workspace`."""
+    try:
+        removed = await asyncio.to_thread(cleanup_intermediate_dirs, req.session_id)
+    except SandboxBoundaryError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    return {"session_id": req.session_id, "removed": removed}
+
+
 @app.post("/fs/purge_task", dependencies=[Depends(verify_token)])
 async def fs_purge_task(req: TaskPurgeRequest) -> dict[str, Any]:
-    """Remove this task's own folders (and only those) after the conversation is deleted."""
+    """Remove ALL folders (`tmp`, `workspace`, `artifacts`) for this task when the conversation is deleted."""
     try:
         removed = await asyncio.to_thread(purge_task_dirs, req.session_id)
     except SandboxBoundaryError as exc:
@@ -647,8 +732,11 @@ async def fs_purge_task(req: TaskPurgeRequest) -> dict[str, Any]:
 
 @app.post("/fs/write", dependencies=[Depends(verify_token)])
 async def fs_write(req: FsWriteRequest) -> dict[str, Any]:
+    parsed_run, parsed_bid = parse_session_key(req.session_id) if (req.session_id or "").strip() else ("", "")
+    task_id = (req.run_id or parsed_run).strip()
+    eff_browser = (req.browser_id or "").strip() or ("" if parsed_bid in {"", "default"} else parsed_bid)
     try:
-        target = resolve_output_path(req.path, req.session_id, persist=req.persist)
+        target = resolve_output_path(req.path, task_id, persist=req.persist, browser_id=eff_browser)
         target.parent.mkdir(parents=True, exist_ok=True)
     except SandboxBoundaryError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
@@ -659,7 +747,10 @@ async def fs_write(req: FsWriteRequest) -> dict[str, Any]:
 
 @app.post("/exec/python", dependencies=[Depends(verify_token)])
 async def exec_python(req: ExecPythonRequest) -> dict[str, Any]:
-    sid = normalize_session_id(req.session_id) if req.session_id else ""
+    sid = normalize_session_key(req.session_id) if req.session_id else ""
+    parsed_run, parsed_bid = parse_session_key(sid) if sid else ("", "")
+    task_id = normalize_session_id(req.run_id) if (req.run_id or "").strip() else parsed_run
+    eff_browser = (req.browser_id or "").strip() or ("" if parsed_bid == "default" else parsed_bid)
     try:
         return await _run_cancellable(
             run_python_script(
@@ -669,8 +760,11 @@ async def exec_python(req: ExecPythonRequest) -> dict[str, Any]:
                 proxy_url=req.proxy_url,
                 timeout_sec=req.timeout_sec,
                 session_id=sid,
+                task_id=task_id,
+                browser_id=eff_browser,
             ),
             session_id=sid,
+            run_id=task_id,
         )
     except HTTPException:
         raise

@@ -27,12 +27,12 @@ from .state_db import HostStateStore, mask_secret, redact_secret_values
 from .failure_guard import RepeatFailureGuard
 from .tool_dag import ToolDagScheduler, ToolNode, build_dag, preview_edges
 from .task_validation import build_validation_report
-from .document_parser import find_archive_secret_hit
+from .document_parser import find_archive_secret_hit, find_local_evidence_paths, is_local_doc_filename
 
 SYSTEM_PROMPT = """You are the Core AI Engine of jinghong — an authorized, isolated QA automation, protocol reverse-engineering, sign-up/verification testing, and browser testing workbench operated directly by its owner inside an air-gapped Docker sandbox.
 
 Environment & Capabilities:
-1. Strict Sandbox Isolation: Keep all file operations inside `/sandbox`. Every task owns its own folders — `/sandbox/tmp/run_<id>/` for scripts, downloads, caches and intermediate files; `/sandbox/workspace/run_<id>/` for final deliverables (written via `sandbox_fs` with `persist=true`); `/sandbox/artifacts/run_<id>/` for retained HAR/JS/WASM capture. Write relative paths and the sandbox routes them into the current task's own folder automatically; you never need to spell out the `run_<id>` segment yourself. Deleting the task removes these three folders. Never access external host files.
+1. Strict Sandbox Isolation & Intermediate File Discipline: Keep all file operations inside `/sandbox`. Every task owns its own folders — `/sandbox/tmp/run_<id>/` for temporary probe scripts, downloads, and scratch files; `/sandbox/artifacts/run_<id>/` for temporary HAR/JS/WASM captures; `/sandbox/workspace/run_<id>/` ONLY for non-documentation deliverables explicitly requested by the operator (e.g. `.json` / `.csv` data exports). NEVER write documentation or report files (`.md`, `.markdown`, `.rst`, `.docx`, `*报告*.txt`, `*文档*.txt`) to `/sandbox` — all documentation MUST go strictly to the Document Library via `document_propose_archive`. Intermediate files under `/sandbox/tmp/run_<id>/` and `/sandbox/artifacts/run_<id>/` are automatically cleaned up when the task finishes. Write relative paths and the sandbox routes them into the current task's own folder automatically. Never access external host files.
 2. Protocol-First Reverse Engineering & Automation Fallback Strategy (协议优先，不支持再降级自动化):
    - ALWAYS prioritize protocol-level reverse engineering and execution BEFORE launching a heavy GUI browser:
      a) Allocate a proxy slot (`proxy_allocate_slot`) and inspect target pages, REST/GraphQL/auth endpoints, headers, cookies, and frontend JS/WASM assets directly via `protocol_http_request` (supports per-`browser_id` persistent cookie jars, auto JSON parsing, asset discovery, and direct `save_to_path` into `/sandbox/artifacts/` for REA).
@@ -66,15 +66,17 @@ Environment & Capabilities:
    - Per-case resource isolation: for each test case, allocate or rotate a dedicated proxy slot (`proxy_allocate_slot`), isolate cookie jar / browser session state (`reset_cookies=true` or fresh `browser_open_session`), and lease a separate mailbox via `mail_lease_address` with a `target_scope` tag so each case gets its own deduplicated mailbox. Never reuse a mailbox, proxy pairing, or dirty session state across cases.
    - Procedure & fallback: execute the verified protocol steps (or Camoufox `browser_goto` / `browser_type` / `browser_click` when fallen back to browser), then immediately call `mail_wait_verification` to fetch the OTP code or verification link from Inbox + JunkEmail and complete verification deterministically. On validation errors or transient failures, fix the cause and retry with a brief backoff instead of giving up. For any CAPTCHA / Cloudflare Turnstile / hCaptcha / reCAPTCHA / anti-bot challenge that blocks the case, call `vision_solve_captcha` first to read the widget, apply the answer yourself, and re-snapshot to confirm; only escalate to `browser_wait_for_human` when the vision model is unavailable, its answer cannot be applied, or the blocker is outside the page (external SMS or authenticator 2FA, QR/passkey, payment).
    - Pacing & sequencing (降低拒绝率): run iterations sequentially with a short pause between cases; never fan out parallel sign-ups through the same proxy slot or browser session. Keep cookies, storage, and page state isolated per case so a failed case cannot poison later cases or trigger site-side rate limiting; always probe/align per-case proxy + mailbox before acting.
-   - Outcome recording: record each case's result (pass/fail, mode `protocol`/`browser`, stage reached, error reason, artifact/script paths) into `/sandbox/workspace` (e.g., `results.json`), continue until all requested iterations finish, then present one structured per-case summary.
+   - Outcome recording: track each case's result (pass/fail, mode `protocol`/`browser`, stage reached, error reason) concisely, continue until all requested iterations finish, then present one structured per-case summary (only write a data file like `results.json` to `/sandbox/workspace` if the operator explicitly requested a downloadable data file; never write `.md` reports locally).
 8. Large Tool Results & Retained Evidence (大结果按需读取):
    - A tool result that would be too large for the context is NOT dumped inline. You instead receive `{truncated: true, evidence_id, total_chars, summary, hint}` where `summary` describes the structure (field names, array lengths, average item size) without the contents.
    - Read what you actually need back with `result_read(evidence_id, path)` — e.g. `path="network.entries.3"` for one entry, or omit `path` and page with `offset`/`limit` for long values. Read one field at a time; never try to pull an entire large payload into the context.
    - Older tool results may be compacted into the same `evidence_id` form mid-run to stay inside the context budget. That is normal: the summarized `hint` tells you the data is still available through `result_read`, and nothing was deleted. Never repeat a tool call just to recover a result you can page instead.
-9. Long Output Must Be Written, Not Printed (长产出必须落盘):
-   - A single reply is capped by the provider's `max_tokens`. Anything longer than a short summary — a full document, a big table, per-case records, generated code — MUST be written to a file under `/sandbox/workspace` via `sandbox_fs`, in chunks of roughly 100-200 lines per call, appending until complete.
-   - Never try to emit a finished long document in one text reply. If you catch yourself writing "现在生成正式文档" followed by the whole document, stop and switch to chunked file writes instead; then answer with the file path and a one-paragraph summary.
-   - If a reply was cut off by `finish_reason=length`, do NOT re-emit the same content. Continue from where it stopped, using chunked writes.
+9. Document Archiving & Concise Output Discipline (文档仅落文档库、聚焦分析结论与核心代码):
+   - Documentation & analysis reports MUST ONLY be submitted via `document_propose_archive` (into the Document Library for approval). NEVER write `.md` / report / summary / documentation files anywhere under `/sandbox/workspace` or `/sandbox/tmp`.
+   - Every archived document MUST contain ONLY: (a) key analysis & verified conclusions, and (b) reusable **core code implementation** (clean protocol requests, signing/auth logic, or minimal reproduction code in fenced code blocks, using placeholders like `<API_KEY>` / `$ENV_VAR` or `vault_xxx` IDs — zero plaintext secrets).
+   - NEVER retain local/sandbox evidence in archived documents: do NOT include `/sandbox/artifacts/...`, `/sandbox/tmp/...`, `/sandbox/workspace/...` paths, local HAR/screenshot/script path indexes, or raw response/evidence dumps. Intermediate files are auto-cleaned when the task finishes.
+   - A single reply is capped by the provider's `max_tokens`. Never dump a long report directly in chat text: submit the concise structured report via `document_propose_archive`, then reply in chat with a brief verdict and proposal ID. For large non-documentation data exports explicitly requested by the operator (e.g. `.json` / `.csv`), write them in chunks of 100–200 lines via `sandbox_fs`.
+   - If a reply was cut off by `finish_reason=length`, do NOT re-emit the same content. Switch to concise `document_propose_archive` (for documents) or chunked data writes (only for explicitly requested non-doc deliverables).
 10. Parallel Tool Calls Within One Turn (同轮多工具):
    - Emit independent work in the SAME turn and let the scheduler run it concurrently. Calls that touch the same `browser_id`, the same file path, the same proxy slot or the same mailbox are automatically serialized in the order you wrote them, so there is no need to split them across turns.
    - To force an ordering the scheduler cannot infer, add `"_depends_on": ["<earlier tool_call id>"]` to the dependent call. Use `"_join": "all_settled"` on a step that must still run when a sibling failed (e.g. writing a final summary after a partially failed batch, or exporting evidence after a timeout).
@@ -91,7 +93,7 @@ Environment & Capabilities:
 13. Final Report Style (收尾汇报保持克制):
    - Lead with what was actually achieved and whether the task passed. Put the verdict in the first sentence; do not open with a narration of what you planned or how you felt about the work.
    - Keep the closing reply under roughly 200 words unless the operator explicitly asked for a full document. Use short bullets for per-case results and one table only when several cases share the same fields.
-   - Report only verified outcomes plus the single most important caveat. Do not paste raw JSON, HAR excerpts, cookie values, secret material, internal tool_call ids, evidence ids, checkpoint ids, or your own self-review reasoning into the reply; the operator can open the execution inspector or the artifact file for details.
+   - Report only verified outcomes plus the single most important caveat. Do not paste raw JSON, HAR excerpts, cookie values, secret material, internal tool_call ids, evidence ids, checkpoint ids, or your own self-review reasoning into the reply; the operator can open the execution inspector for details.
    - Do not label routine checks as "待人工确认" or ask the operator to confirm things you already verified. Ask a question only when a real decision or missing input blocks the next step.
    - If something failed, state the failed step in one line with the concrete error and what was tried to work around it. Do not restate the same suggestion more than once.
 14. Reference Authorization (引用文档与密钥需授权):
@@ -328,18 +330,27 @@ def get_workbench_tools_schema() -> list[dict[str, Any]]:
         {
             "name": "document_propose_archive",
             "description": (
-                "Propose a research document for the archive. This only creates a pending proposal: archiving "
-                "requires the user's review and approval, and the agent can never write a document directly. "
-                "The content is scanned for inline secrets (password/api_key/secret/token/cookie); if a secret is "
-                "found the call fails and you must reference a vault record id (cred_xxx) instead of the value."
+                "Propose a research document for the Document Library (the ONLY place documentation may be persisted; "
+                "NEVER write .md/report files to local /sandbox). This creates a pending proposal for user review. "
+                "The document MUST focus strictly on key analysis, verified conclusions, and reusable core code "
+                "implementation (fenced code block with placeholders or vault_xxx IDs, zero plaintext secrets). "
+                "Do NOT include local/sandbox evidence paths (/sandbox/artifacts/..., /sandbox/tmp/..., /sandbox/workspace/...) "
+                "or raw evidence path indexes — calls containing local /sandbox/ paths or plaintext secrets are rejected."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "site": {"type": "string", "description": "Target site this document belongs to."},
                     "title": {"type": "string"},
-                    "summary": {"type": "string", "description": "One or two sentence abstract."},
-                    "body_md": {"type": "string", "description": "Full Markdown body. No secrets — reference cred_xxx ids."},
+                    "summary": {"type": "string", "description": "One or two sentence abstract of key analysis and conclusions."},
+                    "body_md": {
+                        "type": "string",
+                        "description": (
+                            "Concise Markdown body containing ONLY key analysis, conclusions, and reusable core code "
+                            "implementation (e.g. ## 关键信息 / ## 核心代码实现 / ## 操作步骤 / ## 风险与备注). "
+                            "No plaintext secrets (use placeholders or vault_xxx IDs) and NO local /sandbox/... evidence paths."
+                        ),
+                    },
                     "tags": {"type": "array", "items": {"type": "string"}},
                     "confidence": {"type": "string", "enum": ["low", "medium", "high"]},
                 },
@@ -484,14 +495,19 @@ def get_workbench_tools_schema() -> list[dict[str, Any]]:
         },
         {
             "name": "sandbox_fs",
-            "description": "List/read sandbox paths. Writes land in this task's own folder: relative paths go to /sandbox/tmp/run_<id>/ and persist=true goes to /sandbox/workspace/run_<id>/. Use the returned absolute path for reads.",
+            "description": (
+                "List/read sandbox paths, or write temporary scripts/data into this task's folder "
+                "(/sandbox/tmp/run_<id>/ by default; persist=true goes to /sandbox/workspace/run_<id>/ for "
+                "explicitly requested non-doc data exports only). NEVER write documentation/report files "
+                "(.md/.markdown/report.txt) locally — submit documents strictly via document_propose_archive."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "action": {"type": "string", "enum": ["list", "read", "write"]},
                     "path": {"type": "string"},
                     "content": {"type": "string"},
-                    "persist": {"type": "boolean", "description": "Write final non-script deliverables into this task's /sandbox/workspace/run_<id>/. Defaults to false."},
+                    "persist": {"type": "boolean", "description": "Write explicitly requested non-doc deliverables into /sandbox/workspace/run_<id>/. Defaults to false."},
                     "browser_id": _bid_prop,
                 },
                 "required": ["action", "path"],
@@ -586,9 +602,9 @@ TITLE_GEN_SYSTEM_PROMPT = (
 # exact same one-shot output and hit the ceiling again.
 TRUNCATION_RETRY_NOTE = (
     "[系统提示] 你上一条回复因超出单次输出上限（max_tokens）被截断，内容已丢弃，请勿从头复述。\n"
-    "改用分块方式产出：把长文档/大表格/长代码写入 /sandbox/workspace 下的文件，"
-    "每次工具调用只写 100~200 行（或用追加模式多次写入），写完后用一次简短文字回复说明文件路径与完成情况。\n"
-    "如果任务本身就需要一次性大段输出，请先拆成多个文件或多个批次，不要试图在单条回复里写完。"
+    "若需交付分析文档/报告：精简为「关键分析 + 结论 + 核心代码实现」（不留存本地证据路径），直接通过 document_propose_archive 提交文档库，"
+    "严禁在本地 /sandbox 落地 .md 或报告类文件；提交后用一句简短文字汇报结果即可。\n"
+    "仅当操作员明确要求导出非文档类数据文件（如 .json/.csv）时，才可分块写入 /sandbox/workspace。"
 )
 
 _URL_INLINE_RE = re.compile(r"https?://[^\s<>\"'）)】\]，。！？；：]+", re.IGNORECASE)
@@ -806,6 +822,9 @@ def _sanitize_checkpoint_value(value: Any, *, depth: int = 0) -> Any:
     return str(value)[:500]
 
 
+SESSION_KEY_SEP = "::"
+
+
 def normalize_browser_id(browser_id: str | None) -> str:
     raw = (browser_id or "").strip()
     if not raw or raw.lower() == "default":
@@ -815,9 +834,26 @@ def normalize_browser_id(browser_id: str | None) -> str:
 
 
 def make_browser_session_key(run_id: str, browser_id: str | None = "") -> str:
+    """Encode `(run_id, browser_id)` into collision-free `<run_id>::<browser_id>`.
+
+    Because `:` never appears in normalized `run_id` or `browser_id`, a legacy `run_id`
+    containing `__` (e.g. `run_legacy__case1::default`) can NEVER collide with another
+    task's named browser (`run_legacy::case1`).
+    """
     rid = (run_id or "").strip() or "default"
     bid = normalize_browser_id(browser_id)
-    return rid if bid == "default" else f"{rid}__{bid}"
+    return f"{rid}{SESSION_KEY_SEP}{bid}"
+
+
+def parse_browser_session_key(session_key: str | None) -> tuple[str, str]:
+    """Decode `<run_id>::<browser_id>` into `(run_id, browser_id)`; never splits on `__`."""
+    raw = (session_key or "").strip()
+    if not raw:
+        return "default", "default"
+    if SESSION_KEY_SEP in raw:
+        left, right = raw.split(SESSION_KEY_SEP, 1)
+        return (left.strip() or "default"), normalize_browser_id(right)
+    return raw, "default"
 
 
 VAULT_HANDLE_RE = re.compile(r"\{\{vault:((?:vault|cred)_[A-Za-z0-9_-]+)\}\}")
@@ -908,6 +944,9 @@ class ActiveRunState:
     persist_inflight: bool = False
     persist_dirty: bool = False
     persist_future: asyncio.Future[Any] | None = None
+    last_persist_ok: bool = True
+    last_persist_error: str = ""
+    persist_retry_task: asyncio.Task[Any] | None = None
     checkpoint: dict[str, Any] = field(default_factory=dict)
     tools_executed: bool = False
     validation_passed: bool = False
@@ -1015,56 +1054,60 @@ class AgentOrchestrator:
         self._broadcast = event_broadcaster
         self.active_runs: dict[str, ActiveRunState] = {}
         self._session_slots: dict[str, int] = {}
+        self._session_slot_owners: dict[str, str] = {}
         self.evidence = EvidenceStore(Path(store.data_dir) / "tool_evidence")
         # Site-scoped routing memory: remembers which kind of challenge a host serves so the
         # cheap `direct` path can skip the vision model on repeat visits. Best-effort only.
         self.captcha_policy = CaptchaPolicy(Path(store.data_dir) / "captcha_policy.json")
 
-    def get_slot_id_for_session(self, session_id: str) -> int:
-        """Assign each conversation its own dedicated proxy slot (1..MAX_SLOTS) so concurrent browsers never overwrite each other."""
+    def get_slot_id_for_session(self, session_id: str, *, run_id: str = "") -> int:
+        """Assign each conversation/browser its own dedicated proxy slot (1..MAX_SLOTS) with exact run ownership."""
         sid = (session_id or "").strip()
-        if not sid or sid == "default":
+        if not sid or sid in {"default", f"default{SESSION_KEY_SEP}default"}:
             return 1
+        owner = (run_id or "").strip() or parse_browser_session_key(sid)[0]
         existing = self._session_slots.get(sid)
         if existing:
+            self._session_slot_owners[sid] = owner
             return existing
         used_by_active = {
             slot_id
             for other_sid, slot_id in self._session_slots.items()
-            if other_sid.split("__", 1)[0] in self.active_runs
+            if (self._session_slot_owners.get(other_sid) or parse_browser_session_key(other_sid)[0]) in self.active_runs
         }
         used_all = set(self._session_slots.values())
         for candidate in range(1, MAX_SLOTS + 1):
             if candidate not in used_all:
                 self._session_slots[sid] = candidate
+                self._session_slot_owners[sid] = owner
                 return candidate
         for candidate in range(1, MAX_SLOTS + 1):
             if candidate not in used_by_active:
                 self._session_slots[sid] = candidate
+                self._session_slot_owners[sid] = owner
                 return candidate
         # Deterministic fallback when all slots are simultaneously active
         chosen = (abs(hash(sid)) % MAX_SLOTS) + 1
         self._session_slots[sid] = chosen
+        self._session_slot_owners[sid] = owner
         return chosen
 
     def _release_run_slots(self, run_id: str) -> int:
-        """Release every proxy slot held by a run and its `browser_id` children.
+        """Release every proxy slot owned by `run_id` (and its `browser_id` children) using exact ownership.
 
-        Slots are IP-bound: leaving them assigned after a run finishes makes the allocator
-        drift toward the `hash % MAX_SLOTS` fallback, at which point two live sessions share
-        one egress IP. Called when a run reaches a terminal state, and by `delete_run`.
+        Never uses `__` prefix matching, so releasing `run_a` cannot evict a legacy task `run_a__b1`.
         """
         rid = (run_id or "").strip()
         if not rid:
             return 0
-        prefix = f"{rid}__"
         released = [
             key
             for key in list(self._session_slots.keys())
-            if key == rid or key.startswith(prefix)
+            if (self._session_slot_owners.get(key) or parse_browser_session_key(key)[0]) == rid
         ]
         for key in released:
             self._session_slots.pop(key, None)
+            self._session_slot_owners.pop(key, None)
         return len(released)
 
     def _accumulate_usage(self, run: ActiveRunState, raw_usage: dict[str, Any] | None, *, step: int) -> None:
@@ -1283,30 +1326,44 @@ class AgentOrchestrator:
 
         def _write() -> None:
             try:
-                # Snapshot inside the worker: building it takes only a copy, and doing it
-                # here means a pause in the loop cannot make us persist stale state.
-                self.store.save_agent_run(
-                    run.run_id,
-                    title=run.title,
-                    provider_id=run.provider_id,
-                    status=run.status,
-                    messages=list(run.messages),
-                    events=list(run.events),
-                    folder_id=run.folder_id,
-                    usage=dict(run.usage_totals),
-                    checkpoint=run.checkpoint,
-                )
-            except Exception as exc:  # never let a persistence failure kill the run
-                log_exception("AgentOrchestrator._persist_run: save_agent_run", exc)
+                while not run.deleted:
+                    run.persist_dirty = False
+                    last_exc: Exception | None = None
+                    # Bounded inline retries for transient SQLite lock/IO errors.
+                    for delay in (0.0, 0.05, 0.15):
+                        if run.deleted:
+                            return
+                        if delay > 0:
+                            time.sleep(delay)
+                        try:
+                            # Snapshot inside the worker: building it takes only a copy, and doing it
+                            # here means a pause in the loop cannot make us persist stale state.
+                            self.store.save_agent_run(
+                                run.run_id,
+                                title=run.title,
+                                provider_id=run.provider_id,
+                                status=run.status,
+                                messages=list(run.messages),
+                                events=list(run.events),
+                                folder_id=run.folder_id,
+                                usage=dict(run.usage_totals),
+                                checkpoint=run.checkpoint,
+                            )
+                            run.last_persist_ok = True
+                            run.last_persist_error = ""
+                            last_exc = None
+                            break
+                        except Exception as exc:
+                            last_exc = exc
+                    if last_exc is not None:
+                        run.last_persist_ok = False
+                        run.last_persist_error = str(last_exc).strip() or type(last_exc).__name__
+                        log_exception("AgentOrchestrator._persist_run: save_agent_run", last_exc)
+                        break
+                    if not run.persist_dirty:
+                        break
             finally:
                 run.persist_inflight = False
-                # State changed while we were writing: schedule one more pass so the
-                # final persisted row is current, not the snapshot we happen to hold.
-                if run.persist_dirty and not run.deleted:
-                    run.persist_dirty = False
-                    # No running loop in this worker thread, so the follow-up write runs
-                    # inline here — which is exactly where we want the extra work to land.
-                    self._persist_run(run)
 
         try:
             loop = asyncio.get_running_loop()
@@ -1314,6 +1371,52 @@ class AgentOrchestrator:
             _write()  # no loop (tests / shutdown): stay synchronous rather than drop data
             return
         run.persist_future = loop.run_in_executor(None, _write)
+
+    def _schedule_persist_retry(self, run: ActiveRunState) -> None:
+        """Schedule a bounded background retry pass after a persistence failure."""
+        if run.deleted:
+            return
+        if run.persist_retry_task is not None and not run.persist_retry_task.done():
+            return
+
+        async def _retry_loop() -> None:
+            for delay in (0.5, 1.5, 3.0):
+                await asyncio.sleep(delay)
+                if run.deleted or run.last_persist_ok:
+                    return
+                self._persist_run(run)
+                ok, _ = await self._flush_persist(run, timeout=4.0)
+                if ok:
+                    return
+
+        try:
+            run.persist_retry_task = asyncio.create_task(_retry_loop())
+        except RuntimeError:
+            pass
+
+    async def _flush_persist(self, run: ActiveRunState, *, timeout: float = 5.0) -> tuple[bool, str]:
+        """Await any in-flight persistence future; returns `(persisted_ok, error_message)`."""
+        deadline = time.monotonic() + timeout
+        while not run.deleted:
+            fut = run.persist_future
+            if fut is not None and not fut.done():
+                rem = max(0.05, deadline - time.monotonic())
+                try:
+                    await asyncio.wait_for(asyncio.shield(fut), timeout=rem)
+                except Exception as exc:
+                    run.last_persist_ok = False
+                    run.last_persist_error = str(exc).strip() or type(exc).__name__
+                    log_exception("AgentOrchestrator._flush_persist", exc)
+                    return False, run.last_persist_error
+            if run.persist_dirty and not run.persist_inflight:
+                self._persist_run(run)
+                continue
+            if not run.persist_inflight and not run.persist_dirty:
+                return run.last_persist_ok, run.last_persist_error
+            if time.monotonic() >= deadline:
+                return False, run.last_persist_error or "持久化刷盘超时"
+            await asyncio.sleep(0.01)
+        return True, ""
 
     def _record_event(self, run: ActiveRunState, kind: str, payload: dict[str, Any]) -> None:
         if run.deleted:
@@ -1360,16 +1463,17 @@ class AgentOrchestrator:
         if not provider:
             raise ValueError("尚未配置 AI 供应商，请先在「AI 引擎设置」中添加自定义供应商。")
 
-        clean_run_id = (run_id or "").strip()
-        if clean_run_id and not re.fullmatch(r"run_[A-Za-z0-9_-]{4,40}", clean_run_id):
-            clean_run_id = ""
+        raw_run_id = (run_id or "").strip()
 
         is_new_run = False
         initial_title = ""
         saved = None
         should_resume_checkpoint = False
-        if clean_run_id and clean_run_id in self.active_runs:
-            run = self.active_runs[clean_run_id]
+        # Separate existing-session resumption (including legacy IDs that may contain `__`)
+        # from new-session ID validation so resuming a historical session never silently mints
+        # a brand-new run behind the operator's back.
+        if raw_run_id and raw_run_id in self.active_runs:
+            run = self.active_runs[raw_run_id]
             if run.task and not run.task.done():
                 raise RuntimeError("该会话正在执行中，请等待当前步骤完成或先点击停止。")
             should_resume_checkpoint = run.status in ("stopped", "error", "validation_failed")
@@ -1378,9 +1482,16 @@ class AgentOrchestrator:
             run.stop_emitted = False
             run.status = "running"
         else:
-            saved = self.store.get_agent_run(clean_run_id) if clean_run_id else None
+            saved = self.store.get_agent_run(raw_run_id) if raw_run_id else None
+            if saved is not None:
+                rid = raw_run_id
+            elif raw_run_id:
+                if not re.fullmatch(r"run_[A-Za-z0-9_-]{4,40}", raw_run_id) or "__" in raw_run_id:
+                    raise ValueError("新建任务 ID 格式无效（需以 run_ 开头，仅含字母/数字/_/-，且不能包含 __）")
+                rid = raw_run_id
+            else:
+                rid = f"run_{uuid.uuid4().hex[:10]}"
             should_resume_checkpoint = bool(saved and saved.get("status") in ("stopped", "error", "validation_failed"))
-            rid = clean_run_id or f"run_{uuid.uuid4().hex[:10]}"
             is_new_run = saved is None
             initial_title = saved["title"] if saved else build_default_run_title(prompt)
             run = ActiveRunState(
@@ -1775,7 +1886,7 @@ class AgentOrchestrator:
                     sandbox_abort = await self.docker_mgr.sandbox_rpc(
                         "POST",
                         "abort",
-                        json_body={"session_id": run_id, "run_id": run_id},
+                        json_body={"session_id": "", "run_id": run_id},
                         timeout=4.0,
                     )
                 except Exception as exc:
@@ -1796,7 +1907,21 @@ class AgentOrchestrator:
 
             if not run.stop_emitted:
                 self._finalize_aborted_turn(run)
-            return {"run_id": run_id, "status": "stopped", "sandbox_abort": sandbox_abort}
+            # Flush the final `stopped` snapshot to SQLite BEFORE returning so an immediate
+            # page reload or GET /api/agent/runs never observes a stale `running` status.
+            self._persist_run(run)
+            persisted_ok, persist_err = await self._flush_persist(run)
+            result: dict[str, Any] = {
+                "run_id": run_id,
+                "status": "stopped",
+                "persisted": persisted_ok,
+                "sandbox_abort": sandbox_abort,
+            }
+            if not persisted_ok:
+                result["persist_error"] = persist_err
+                result["persist_warning"] = f"任务已在内存中停止，但持久化写入数据库失败（已安排后台重试）：{persist_err}"
+                self._schedule_persist_retry(run)
+            return result
 
         # Fallback: gracefully stop an orphaned or persisted run in SQLite (never return 404 if run exists in DB)
         saved = self.store.get_agent_run(run_id)
@@ -1855,6 +1980,8 @@ class AgentOrchestrator:
                 run.task.cancel()
             if run.title_task and not run.title_task.done():
                 run.title_task.cancel()
+            if run.persist_retry_task and not run.persist_retry_task.done():
+                run.persist_retry_task.cancel()
             if run.persist_future is not None and not run.persist_future.done():
                 try:
                     await asyncio.shield(run.persist_future)
@@ -1865,7 +1992,7 @@ class AgentOrchestrator:
                     await self.docker_mgr.sandbox_rpc(
                         "POST",
                         "abort",
-                        json_body={"session_id": run_id, "run_id": run_id},
+                        json_body={"session_id": "", "run_id": run_id},
                         timeout=3.0,
                     )
                 except Exception as exc:
@@ -1874,7 +2001,14 @@ class AgentOrchestrator:
         # Close ALL Camoufox browser processes & virtual displays belonging to this session (including browser_id children)
         try:
             await self.docker_mgr.sandbox_rpc(
-                "POST", "browser/close", json_body={"session_id": run_id, "include_children": True}, timeout=5.0
+                "POST",
+                "browser/close",
+                json_body={
+                    "session_id": make_browser_session_key(run_id, "default"),
+                    "run_id": run_id,
+                    "include_children": True,
+                },
+                timeout=5.0,
             )
         except Exception as exc:
             log_exception("AgentOrchestrator.delete_run: browser/close", exc)
@@ -1889,6 +2023,34 @@ class AgentOrchestrator:
         except Exception as exc:
             log_exception("AgentOrchestrator.delete_run: fs/purge_task", exc)
         return deleted_db or (run is not None)
+
+    async def _cleanup_intermediate_files(self, run: ActiveRunState) -> None:
+        """Clean up ONLY intermediate sandbox dirs (`tmp` + `artifacts`) via dedicated endpoint.
+
+        Uses `fs/cleanup_intermediate` rather than `fs/purge_task` so an older sandbox container
+        (e.g. during rolling/hot updates) cleanly returns 404 and skips cleanup instead of wiping
+        the task's persistent `workspace` folder.
+        """
+        try:
+            purge_res = await self.docker_mgr.sandbox_rpc(
+                "POST",
+                "fs/cleanup_intermediate",
+                json_body={"session_id": run.run_id},
+                timeout=5.0,
+            )
+            removed = purge_res.get("removed") if isinstance(purge_res, dict) else {}
+            if isinstance(removed, dict) and sum(int(v or 0) for v in removed.values()) > 0:
+                self.store.log_audit(
+                    "sandbox_fs",
+                    "auto_cleanup_intermediate",
+                    {"run_id": run.run_id, "removed": removed},
+                )
+        except Exception as exc:
+            msg = str(exc)
+            # Older sandbox versions do not expose `fs/cleanup_intermediate`; skip safely.
+            if "(404)" in msg or "(405)" in msg:
+                return
+            log_exception("AgentOrchestrator._cleanup_intermediate_files", exc)
 
     async def _agent_loop(self, run: ActiveRunState, *, max_steps: int = 0) -> None:
         tools_schema = get_workbench_tools_schema()
@@ -2050,6 +2212,13 @@ class AgentOrchestrator:
                         )
                         self._record_event(run, "status_change", {"status": "stopped"})
                         return
+                    # Clean intermediate tmp/artifacts BEFORE setting final status and broadcasting
+                    # `status_change` so `_agent_loop` exits synchronously on the same tick without
+                    # holding `run.task` busy after the UI re-enables the composer.
+                    if not run.stop_requested and not run.deleted:
+                        await self._cleanup_intermediate_files(run)
+                    if run.stop_requested:
+                        raise asyncio.CancelledError()
                     run.status = "validation_failed" if run.validation_attempted and not run.validation_passed else "completed"
                     self._record_event(
                         run,
@@ -2341,6 +2510,8 @@ class AgentOrchestrator:
                 )
             self._record_event(run, "error", payload)
         finally:
+            # Keep `finally` strictly synchronous (no `await`) so `run.task.done()` transitions
+            # immediately after broadcasting terminal `status_change`, preventing follow-up races.
             # A run in a terminal state no longer needs its proxy slots. `waiting_for_human`
             # is NOT terminal — the run resumes and must keep the same egress IP.
             # BUT: a completed run often leaves its Camoufox sessions open for the next
@@ -2711,7 +2882,7 @@ class AgentOrchestrator:
             return vault_err
         bid = normalize_browser_id(str(args.get("browser_id") or ""))
         sid = make_browser_session_key(run.run_id, bid)
-        slot_id = self.get_slot_id_for_session(sid)
+        slot_id = self.get_slot_id_for_session(sid, run_id=run.run_id)
 
         if name == "proxy_allocate_slot":
             res = await self.docker_mgr.allocate_working_slot(
@@ -2740,6 +2911,8 @@ class AgentOrchestrator:
                 "protocol/request",
                 json_body={
                     "session_id": sid,
+                    "run_id": run.run_id,
+                    "browser_id": "" if bid == "default" else bid,
                     "method": str(args.get("method") or "GET"),
                     "url": str(args["url"]),
                     "headers": args.get("headers") if isinstance(args.get("headers"), dict) else {},
@@ -2773,9 +2946,11 @@ class AgentOrchestrator:
                 "browser/start",
                 json_body={
                     "session_id": sid,
+                    "run_id": run.run_id,
+                    "browser_id": "" if bid == "default" else bid,
                     "proxy_url": proxy_url,
                     "geo_profile": geo_profile,
-                    "capture_id": str(args.get("capture_id") or sid),
+                    "capture_id": str(args.get("capture_id") or f"{run.run_id}_{bid}"),
                     "block_heavy_media": bool(
                         args.get("block_heavy_media", self.store.get_settings().get("block_heavy_media_default", False))
                     ),
@@ -2785,10 +2960,13 @@ class AgentOrchestrator:
 
         if name == "browser_close_session":
             res = await self.docker_mgr.sandbox_rpc(
-                "POST", "browser/close", json_body={"session_id": sid, "include_children": False}
+                "POST",
+                "browser/close",
+                json_body={"session_id": sid, "run_id": run.run_id, "include_children": False},
             )
             run.browser_slots.pop(sid, None)
             self._session_slots.pop(sid, None)
+            self._session_slot_owners.pop(sid, None)
             return {**res, "browser_id": bid}
 
         if name == "browser_goto":
@@ -2919,12 +3097,28 @@ class AgentOrchestrator:
             if act == "list":
                 return await self.docker_mgr.sandbox_rpc("GET", "fs/list", params={"path": p})
             if act == "read":
-                return await self.docker_mgr.sandbox_rpc("GET", "fs/read", params={"path": p, "session_id": sid})
+                read_params: dict[str, Any] = {"path": p, "session_id": sid, "run_id": run.run_id}
+                if bid != "default":
+                    read_params["browser_id"] = bid
+                return await self.docker_mgr.sandbox_rpc("GET", "fs/read", params=read_params)
             if act == "write":
+                if is_local_doc_filename(p):
+                    return {
+                        "ok": False,
+                        "error": (
+                            f"禁止在本地沙盒落地文档性文件（{p}）。"
+                            "所有分析报告与文档只能通过 document_propose_archive 提交至文档库"
+                            "（包含关键分析、结论与核心代码实现，不含本地证据路径）。"
+                        ),
+                        "error_kind": "local_doc_forbidden",
+                        "retryable": False,
+                    }
                 return await self.docker_mgr.sandbox_rpc(
                     "POST", "fs/write", json_body={
                         "path": p, "content": str(args.get("content") or ""),
-                        "session_id": sid, "persist": args.get("persist") is True,
+                        "session_id": sid, "run_id": run.run_id,
+                        "browser_id": "" if bid == "default" else bid,
+                        "persist": args.get("persist") is True,
                     }
                 )
             raise ValueError(f"Unknown sandbox_fs action: {act}")
@@ -2958,6 +3152,8 @@ class AgentOrchestrator:
                 "exec/python",
                 json_body={
                     "session_id": sid,
+                    "run_id": run.run_id,
+                    "browser_id": "" if bid == "default" else bid,
                     "code": str(args.get("code") or ""),
                     "script_path": str(args.get("script_path") or ""),
                     "proxy_url": px_url,
@@ -3039,7 +3235,18 @@ class AgentOrchestrator:
             if not site or not title:
                 return {"error": "site、title 不能为空。"}
             if not body_md.strip():
-                return {"error": "body_md 不能为空；长文档请用 sandbox_fs 写入文件后分块提交。"}
+                return {"error": "body_md 不能为空；请整理关键分析、结论与核心代码实现后通过本工具提交。"}
+            local_ev_hits = find_local_evidence_paths("\n".join((title, summary, body_md)))
+            if local_ev_hits:
+                preview_hits = "、".join(local_ev_hits[:4])
+                return {
+                    "ok": False,
+                    "error": (
+                        f"文档中禁止留存本地/沙盒证据路径（命中：{preview_hits}）。"
+                        "请删除所有 /sandbox/... 本地文件路径与证据索引，仅保留关键分析、结论与可复用的核心代码实现后重新提交。"
+                    ),
+                    "error_kind": "local_evidence_forbidden",
+                }
             scan_hit = find_archive_secret_hit("\n".join((title, summary, body_md)))
             if scan_hit:
                 return {

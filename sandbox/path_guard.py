@@ -9,8 +9,43 @@ from pathlib import Path
 
 SANDBOX_ROOT = Path(os.environ.get("SANDBOX_ROOT", "/sandbox")).resolve()
 
+_PURGEABLE_BUCKETS: tuple[str, ...] = ("tmp", "workspace", "artifacts")
+_INTERMEDIATE_BUCKETS: tuple[str, ...] = ("tmp", "artifacts")
+_DOC_FILE_EXTENSIONS: tuple[str, ...] = (
+    ".md",
+    ".markdown",
+    ".rst",
+    ".adoc",
+    ".docx",
+    ".doc",
+    ".pdf",
+    ".rtf",
+    ".org",
+)
+_DOC_TXT_NAME_RE = re.compile(
+    r"(?:(?:^|[\s._-])(?:report|summary|doc|document|readme|analysis|conclusion|guide|notes)(?=$|[\s._-]|[^a-zA-Z])"
+    r"|(?:报告|文档|总结|结论|分析|说明|笔记)).*\.txt$",
+    re.IGNORECASE,
+)
+
+
+def is_doc_file_name(path_str: str) -> bool:
+    """Return True when a filename represents a documentation/report file forbidden on local disk."""
+    clean = (path_str or "").strip().replace("\\", "/")
+    name = clean.rsplit("/", 1)[-1].strip()
+    if not name:
+        return False
+    low = name.lower()
+    if any(low.endswith(ext) for ext in _DOC_FILE_EXTENSIONS):
+        return True
+    return bool(_DOC_TXT_NAME_RE.search(name))
+
+
+SESSION_KEY_SEP = "::"
+
 
 def normalize_session_id(session_id: str | None) -> str:
+    """Normalize a single identifier (run_id or browser_id); never contains `:`."""
     raw = (session_id or "").strip()
     if not raw:
         return "default"
@@ -18,11 +53,54 @@ def normalize_session_id(session_id: str | None) -> str:
     return cleaned or "default"
 
 
+def normalize_browser_subdir(browser_id: str | None) -> str:
+    """Return nested browser subfolder name, or `""` for the default browser instance."""
+    raw = (browser_id or "").strip()
+    if not raw or raw.lower() == "default":
+        return ""
+    cleaned = normalize_session_id(raw)
+    return "" if cleaned.lower() == "default" else cleaned
+
+
+def make_session_key(run_id: str | None, browser_id: str | None = "") -> str:
+    """Encode `(run_id, browser_id)` into a collision-free structured key `<run_id>::<browser_id>`.
+
+    Because `:` is forbidden inside normalized `run_id` and `browser_id`, a legacy `run_id`
+    containing `__` (e.g. `run_legacy__case1` with `default` -> `run_legacy__case1::default`)
+    can NEVER collide with another task's named browser (`run_legacy` with `case1` -> `run_legacy::case1`).
+    """
+    rid = normalize_session_id(run_id)
+    bid = normalize_browser_subdir(browser_id) or "default"
+    return f"{rid}{SESSION_KEY_SEP}{bid}"
+
+
+def normalize_session_key(session_key: str | None) -> str:
+    """Canonicalize either `<run_id>::<browser_id>` or a bare `run_id` into `<run_id>::<browser_id>`."""
+    raw = (session_key or "").strip()
+    if not raw:
+        return make_session_key("default", "default")
+    if SESSION_KEY_SEP in raw:
+        left, right = raw.split(SESSION_KEY_SEP, 1)
+        return make_session_key(left, right)
+    return make_session_key(raw, "default")
+
+
+def parse_session_key(session_key: str | None) -> tuple[str, str]:
+    """Decode `<run_id>::<browser_id>` into `(run_id, browser_id)`; never splits on `__`."""
+    raw = (session_key or "").strip()
+    if not raw:
+        return "default", "default"
+    if SESSION_KEY_SEP in raw:
+        left, right = raw.split(SESSION_KEY_SEP, 1)
+        return normalize_session_id(left), normalize_browser_subdir(right) or "default"
+    return normalize_session_id(raw), "default"
+
+
 def session_matches_scope(candidate: str, scope_id: str) -> bool:
-    """Match an exact session key or any child browser instance (`<run_id>__<browser_id>`)."""
-    scope = normalize_session_id(scope_id)
-    cand = normalize_session_id(candidate)
-    return cand == scope or cand.startswith(f"{scope}__")
+    """Match ONLY when both keys belong to the exact same `run_id` (zero `__` prefix guessing)."""
+    cand_run, _ = parse_session_key(candidate)
+    scope_run, _ = parse_session_key(scope_id)
+    return cand_run == scope_run
 
 
 class SandboxBoundaryError(PermissionError):
@@ -58,7 +136,7 @@ def resolve_sandbox_path(raw_path: str | Path, *, allow_root: bool = True) -> Pa
 
 def run_scope_name(session_id: str) -> str:
     """Folder name that binds sandbox files to one conversation/run (`run_<id>`)."""
-    raw = normalize_session_id(session_id)
+    raw, _ = parse_session_key(session_id)
     if raw.startswith("run_"):
         raw = raw[len("run_") :]
     return f"run_{raw}"
@@ -76,8 +154,38 @@ def _strip_known_prefix(parts: tuple[str, ...] | Path, *prefixes: str) -> Path:
     return rest
 
 
-def session_tmp_dir(session_id: str) -> Path:
-    directory = SANDBOX_ROOT / "tmp" / run_scope_name(session_id)
+def _effective_browser_subdir(session_id: str, browser_id: str = "") -> str:
+    """Resolve explicit `browser_id` or the `<browser_id>` suffix from a `<run_id>::<browser_id>` key."""
+    explicit = normalize_browser_subdir(browser_id)
+    if explicit:
+        return explicit
+    _, parsed_bid = parse_session_key(session_id)
+    return "" if parsed_bid == "default" else parsed_bid
+
+
+def _scoped_bucket_root(
+    bucket_name: str,
+    task_id: str,
+    *,
+    browser_id: str = "",
+    include_browser_subdir: bool = True,
+) -> Path:
+    """Return `/sandbox/<bucket>/run_<task_id>` (or `.../browsers/<browser_id>` when explicitly specified).
+
+    NEVER infers parent/child ownership by splitting `task_id` on `__`, so legacy tasks whose
+    IDs contain `__` stay strictly confined to their own folder and share the exact same ownership
+    rule across creation, read, write, and cleanup.
+    """
+    scope = run_scope_name(task_id)
+    root = SANDBOX_ROOT / bucket_name / scope
+    bsub = _effective_browser_subdir(task_id, browser_id) if include_browser_subdir else ""
+    if bsub:
+        root = root / "browsers" / bsub
+    return root
+
+
+def session_tmp_dir(session_id: str, *, browser_id: str = "") -> Path:
+    directory = _scoped_bucket_root("tmp", session_id, browser_id=browser_id, include_browser_subdir=True)
     if resolve_sandbox_path(directory) != directory:
         raise SandboxBoundaryError("临时目录不能使用软链接")
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -85,18 +193,17 @@ def session_tmp_dir(session_id: str) -> Path:
 
 
 def session_workspace_dir(session_id: str) -> Path:
-    """Per-task deliverable folder. Every run writes only into its own subtree."""
-    directory = SANDBOX_ROOT / "workspace" / run_scope_name(session_id)
+    """Per-task deliverable folder. Every run (and its browser instances) writes only into its own subtree."""
+    directory = _scoped_bucket_root("workspace", session_id, include_browser_subdir=False)
     if resolve_sandbox_path(directory) != directory:
         raise SandboxBoundaryError("工作目录不能使用软链接")
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     return directory
 
 
-def session_artifact_dir(session_id: str, capture_id: str = "") -> Path:
-    """Per-task artifact folder: `/sandbox/artifacts/<run_id>/<capture_id>`."""
-    scope = run_scope_name(session_id)
-    root = SANDBOX_ROOT / "artifacts" / scope
+def session_artifact_dir(session_id: str, capture_id: str = "", *, browser_id: str = "") -> Path:
+    """Per-task artifact folder: `/sandbox/artifacts/run_<id>[/browsers/<browser_id>][/<capture_id>]`."""
+    root = _scoped_bucket_root("artifacts", session_id, browser_id=browser_id, include_browser_subdir=True)
     capture = normalize_session_id(capture_id)
     directory = root / capture if capture_id else root
     if resolve_sandbox_path(directory) != directory:
@@ -105,28 +212,43 @@ def session_artifact_dir(session_id: str, capture_id: str = "") -> Path:
     return directory
 
 
-def resolve_output_path(raw_path: str, session_id: str, *, persist: bool = False) -> Path:
+def resolve_output_path(
+    raw_path: str, session_id: str, *, persist: bool = False, browser_id: str = ""
+) -> Path:
     path = Path(raw_path)
     if not path.name or ".." in path.parts:
         raise SandboxBoundaryError("请指定不含 .. 的文件路径")
+    if is_doc_file_name(path.name):
+        raise SandboxBoundaryError("文档性文件仅允许通过文档库归档，禁止写入本地沙箱")
     if path.is_absolute():
         if not path.is_relative_to(SANDBOX_ROOT):
             raise SandboxBoundaryError("禁止写入沙箱以外的路径")
         path = path.relative_to(SANDBOX_ROOT)
     scope = run_scope_name(session_id)
+    bsub = _effective_browser_subdir(session_id, browser_id)
     if persist:
         if path.suffix.lower() in {".py", ".pyw", ".pyc", ".sh", ".bash", ".js", ".mjs"}:
             raise SandboxBoundaryError("运行脚本只能写入临时目录")
         # `/sandbox/workspace/<file>` and plain `<file>` both land in this run's own folder.
-        path = _strip_known_prefix(path.parts, "workspace", scope)
+        after_ws = _strip_known_prefix(path.parts, "workspace")
+        if after_ws.parts and after_ws.parts[0].startswith("run_") and after_ws.parts[0] != scope:
+            raise SandboxBoundaryError("禁止跨任务写入其他任务目录")
+        path = _strip_known_prefix(after_ws.parts, scope)
         if not path:
             raise SandboxBoundaryError("请指定文件名")
         root = session_workspace_dir(session_id)
     else:
-        root = session_tmp_dir(session_id)
+        root = session_tmp_dir(session_id, browser_id=bsub)
         if path.parts[:1] in {("workspace",), ("artifacts",)}:
             raise SandboxBoundaryError("过程文件只能写入 tmp；保存最终成果请指定 persist=true")
-        path = _strip_known_prefix(path.parts, "tmp", scope)
+        after_tmp = _strip_known_prefix(path.parts, "tmp")
+        if after_tmp.parts and after_tmp.parts[0].startswith("run_") and after_tmp.parts[0] != scope:
+            raise SandboxBoundaryError("禁止跨任务写入其他任务目录")
+        path = _strip_known_prefix(after_tmp.parts, scope)
+        if path.parts[:1] == ("browsers",):
+            if not bsub or len(path.parts) < 2 or path.parts[1] != bsub:
+                raise SandboxBoundaryError("禁止跨浏览器实例写入其他浏览器目录")
+            path = Path(*path.parts[2:])
         if not path:
             raise SandboxBoundaryError("请指定文件名")
     target = root / path
@@ -135,12 +257,17 @@ def resolve_output_path(raw_path: str, session_id: str, *, persist: bool = False
     return target
 
 
-def resolve_task_path(raw_path: str, session_id: str) -> Path:
-    """Resolve a read path, preferring this run's own folder over a legacy flat location.
+def resolve_task_path(raw_path: str, session_id: str, *, browser_id: str = "") -> Path:
+    """Resolve a read path strictly scoped to this task (and browser instance when specified).
 
-    Older runs wrote straight into `/sandbox/workspace` or `/sandbox/tmp`; those files must
-    stay readable, so the per-run location is tried first and the classic path second.
-    Absolute paths outside the sandbox and `..` traversal are still rejected.
+    - For a named child browser (`browser_id` non-default) in `tmp`/`artifacts`:
+      ONLY checks `/sandbox/<bucket>/<scope>/browsers/<bsub>/...`. NEVER falls back to the
+      default browser's `/sandbox/<bucket>/<scope>/...` or legacy flat `/sandbox/<bucket>/...`,
+      and refuses cross-browser `browsers/<other>` paths.
+    - For the default browser (or shared task `workspace`):
+      checks `/sandbox/<bucket>/<scope>/...`, falling back to legacy flat `/sandbox/<bucket>/<rest>`
+      ONLY for non-task-scoped filenames (never `run_*` and never `browsers/*`).
+    - Explicitly refuses paths targeting another task (`<bucket>/run_<other>/...`).
     """
     path = Path(raw_path)
     if ".." in path.parts:
@@ -151,10 +278,27 @@ def resolve_task_path(raw_path: str, session_id: str) -> Path:
         path = path.relative_to(SANDBOX_ROOT)
 
     scope = run_scope_name(session_id)
+    bsub = _effective_browser_subdir(session_id, browser_id)
     bucket = path.parts[:1]
     if bucket and bucket[0] in {"workspace", "tmp", "artifacts"}:
-        rest = _strip_known_prefix(path.parts, bucket[0], scope)
-        candidates = [SANDBOX_ROOT / bucket[0] / scope / rest, SANDBOX_ROOT / bucket[0] / rest]
+        bucket_name = bucket[0]
+        after_bucket = Path(*path.parts[1:])
+        if after_bucket.parts and after_bucket.parts[0].startswith("run_") and after_bucket.parts[0] != scope:
+            raise SandboxBoundaryError("禁止跨任务访问其他任务目录")
+        rest = _strip_known_prefix(path.parts, bucket_name, scope)
+
+        if bsub and bucket_name in {"tmp", "artifacts"}:
+            if rest.parts[:1] == ("browsers",):
+                if len(rest.parts) < 2 or rest.parts[1] != bsub:
+                    raise SandboxBoundaryError("禁止跨浏览器实例访问其他浏览器的临时或采集目录")
+                rel_in_browser = Path(*rest.parts[2:])
+            else:
+                rel_in_browser = rest
+            candidates = [SANDBOX_ROOT / bucket_name / scope / "browsers" / bsub / rel_in_browser]
+        else:
+            candidates = [SANDBOX_ROOT / bucket_name / scope / rest]
+            if not bsub and (not rest.parts or (not rest.parts[0].startswith("run_") and rest.parts[0] != "browsers")):
+                candidates.append(SANDBOX_ROOT / bucket_name / rest)
     else:
         candidates = [SANDBOX_ROOT / path]
 
@@ -167,8 +311,8 @@ def resolve_task_path(raw_path: str, session_id: str) -> Path:
     return candidates[0]
 
 
-def resolve_artifact_target(raw_path: str, session_id: str) -> Path:
-    """Route a write into this task's `/sandbox/artifacts/run_<id>/` folder.
+def resolve_artifact_target(raw_path: str, session_id: str, *, browser_id: str = "") -> Path:
+    """Route a write into this task's `/sandbox/artifacts/run_<id>[/browsers/<browser_id>]/` folder.
 
     Agents pass friendly paths like `/sandbox/artifacts/web_bundle/app.js` (or just
     `web_bundle/app.js`); the per-task segment is added here so callers never have to know it.
@@ -188,12 +332,20 @@ def resolve_artifact_target(raw_path: str, session_id: str) -> Path:
             raise SandboxBoundaryError("禁止写入沙箱以外的路径")
     if path.parts[:1] == ("artifacts",):
         path = Path(*path.parts[1:])
-    path = _strip_known_prefix(path, run_scope_name(session_id))
+    scope = run_scope_name(session_id)
+    bsub = _effective_browser_subdir(session_id, browser_id)
+    if path.parts and path.parts[0].startswith("run_") and path.parts[0] != scope:
+        raise SandboxBoundaryError("禁止跨任务写入其他任务目录")
+    path = _strip_known_prefix(path, scope)
+    if path.parts[:1] == ("browsers",):
+        if not bsub or len(path.parts) < 2 or path.parts[1] != bsub:
+            raise SandboxBoundaryError("禁止跨浏览器实例写入其他浏览器目录")
+        path = Path(*path.parts[2:])
     if path.parts[:1] in {("tmp",), ("workspace",), ("artifacts",)}:
         raise SandboxBoundaryError("采集文件只能写入 artifacts 目录")
     if not path.name:
         raise SandboxBoundaryError("请指定文件名")
-    root = SANDBOX_ROOT / "artifacts" / run_scope_name(session_id)
+    root = _scoped_bucket_root("artifacts", session_id, browser_id=bsub, include_browser_subdir=True)
     root.mkdir(parents=True, exist_ok=True)
     target = root / path
     if target == root or resolve_sandbox_path(target) != target:
@@ -201,16 +353,24 @@ def resolve_artifact_target(raw_path: str, session_id: str) -> Path:
     return target
 
 
-def purge_task_dirs(session_id: str) -> dict[str, int]:
-    """Delete this task's own folders under tmp/workspace/artifacts, never the shared roots."""
+def _purge_buckets(session_id: str, buckets: tuple[str, ...]) -> dict[str, int]:
+    """Delete ONLY this task's exact folder (`bucket/<scope>`) under `buckets`, never siblings or shared roots.
+
+    Multi-browser sessions live under `bucket/<scope>/browsers/<browser_id>`, so deleting the
+    exact task directory cleans all browser instances belonging to this task without ever using
+    sibling name-prefix matching.
+    """
     scope = run_scope_name(session_id)
     if scope in {".", "..", "run_", ""} or "/" in scope:
         raise SandboxBoundaryError("非法的清理目标")
+
     removed: dict[str, int] = {}
-    for name in ("tmp", "workspace", "artifacts"):
+    for name in buckets:
+        if name not in _PURGEABLE_BUCKETS:
+            raise SandboxBoundaryError(f"非法的清理目录: {name}")
         bucket = SANDBOX_ROOT / name
         target = bucket / scope
-        # The bucket itself must stay inside the sandbox and `target` must be its direct child,
+        # The bucket itself must stay inside the sandbox and `target` must be its exact direct child,
         # so a crafted id (e.g. `..`, or a symlinked bucket) can never widen the deletion.
         if resolve_sandbox_path(bucket) != bucket or target.parent != bucket:
             raise SandboxBoundaryError("清理目标越界")
@@ -230,3 +390,16 @@ def purge_task_dirs(session_id: str) -> dict[str, int]:
             pass
         removed[name] = count
     return removed
+
+
+def cleanup_intermediate_dirs(session_id: str) -> dict[str, int]:
+    """Delete ONLY intermediate task folders (`tmp` and `artifacts`, including nested `browsers/`).
+
+    Never touches `workspace`, which holds persistent deliverables and historical user files.
+    """
+    return _purge_buckets(session_id, _INTERMEDIATE_BUCKETS)
+
+
+def purge_task_dirs(session_id: str) -> dict[str, int]:
+    """Delete ALL folders (`tmp`, `workspace`, `artifacts`) for a deleted conversation, never shared roots."""
+    return _purge_buckets(session_id, _PURGEABLE_BUCKETS)

@@ -18,6 +18,16 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
 
+from .document_parser import (
+    TEMPLATE_SITE_EN,
+    TEMPLATE_SITE_ZH,
+    TEMPLATE_SUMMARY_EN,
+    TEMPLATE_SUMMARY_ZH,
+    TEMPLATE_TITLE_EN,
+    TEMPLATE_TITLE_ZH,
+    normalize_document_site,
+    validate_document_fields,
+)
 from .llm_gateway import DEFAULT_MAX_TOKENS, resolve_max_tokens
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -405,15 +415,32 @@ class HostStateStore:
             conn.close()
 
     @contextmanager
-    def _connect(self) -> Iterator[sqlite3.Connection]:
-        conn = sqlite3.connect(str(self.db_path), timeout=15.0, check_same_thread=False)
+    def _connect(self, *, immediate: bool = False) -> Iterator[sqlite3.Connection]:
+        conn = sqlite3.connect(
+            str(self.db_path),
+            timeout=15.0,
+            isolation_level=None if immediate else "",
+            check_same_thread=False,
+        )
         conn.row_factory = sqlite3.Row
         try:
             conn.execute("PRAGMA busy_timeout=15000;")
             conn.execute("PRAGMA foreign_keys=ON;")
             conn.execute("PRAGMA temp_store=MEMORY;")
-            with conn:
-                yield conn
+            if immediate:
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    yield conn
+                except BaseException:
+                    if conn.in_transaction:
+                        conn.execute("ROLLBACK")
+                    raise
+                else:
+                    if conn.in_transaction:
+                        conn.execute("COMMIT")
+            else:
+                with conn:
+                    yield conn
         finally:
             conn.close()
 
@@ -753,12 +780,18 @@ class HostStateStore:
                 conn.execute("ALTER TABLE vault_entries_new RENAME TO vault_entries")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_vault_entries_site ON vault_entries(site, updated_at DESC)")
 
+    @staticmethod
+    def _insert_audit_in_conn(
+        conn: sqlite3.Connection, category: str, action: str, detail: dict[str, Any], ts: float | None = None
+    ) -> None:
+        conn.execute(
+            "INSERT INTO audit_logs (ts, category, action, detail_json) VALUES (?, ?, ?, ?)",
+            (time.time() if ts is None else ts, category, action, json.dumps(detail, ensure_ascii=False)),
+        )
+
     def log_audit(self, category: str, action: str, detail: dict[str, Any]) -> None:
         with self._lock, self._connect() as conn:
-            conn.execute(
-                "INSERT INTO audit_logs (ts, category, action, detail_json) VALUES (?, ?, ?, ?)",
-                (time.time(), category, action, json.dumps(detail, ensure_ascii=False)),
-            )
+            self._insert_audit_in_conn(conn, category, action, detail)
 
     # --- AI Providers CRUD ---
     def upsert_provider(
@@ -2038,8 +2071,9 @@ class HostStateStore:
                 conn.execute("UPDATE vault_entries SET last_used_at = ? WHERE id = ?", (time.time(), entry_id))
         return item
 
-    def create_vault_entry(
+    def _insert_vault_entry_in_conn(
         self,
+        conn: sqlite3.Connection,
         *,
         site: str,
         kind: str,
@@ -2049,7 +2083,8 @@ class HostStateStore:
         note: str = "",
         status: str = "active",
         source: str = "manual",
-    ) -> dict[str, Any]:
+        now: float | None = None,
+    ) -> tuple[str, str, str]:
         site_val = (site or "").strip()
         kind_val = (kind or "").strip() or "account"
         label_val = (label or "").strip()
@@ -2067,30 +2102,55 @@ class HostStateStore:
             raise ValueError(f"无效的来源: {source_val}")
 
         entry_id = f"vault_{uuid.uuid4().hex[:12]}"
-        now = time.time()
+        ts = time.time() if now is None else now
+        conn.execute(
+            """
+            INSERT INTO vault_entries (
+                id, site, kind, label, account, secret_enc, note, status, source,
+                created_at, updated_at, last_used_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+            """,
+            (
+                entry_id,
+                site_val,
+                kind_val,
+                label_val,
+                (account or "").strip(),
+                self.encrypt_secret((secret or "").strip()),
+                (note or "").strip(),
+                status_val,
+                source_val,
+                ts,
+                ts,
+            ),
+        )
+        return entry_id, site_val, source_val
+
+    def create_vault_entry(
+        self,
+        *,
+        site: str,
+        kind: str,
+        label: str,
+        account: str,
+        secret: str,
+        note: str = "",
+        status: str = "active",
+        source: str = "manual",
+    ) -> dict[str, Any]:
         with self._lock, self._connect() as conn:
-            conn.execute(
-                """
-                INSERT INTO vault_entries (
-                    id, site, kind, label, account, secret_enc, note, status, source,
-                    created_at, updated_at, last_used_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
-                """,
-                (
-                    entry_id,
-                    site_val,
-                    kind_val,
-                    label_val,
-                    (account or "").strip(),
-                    self.encrypt_secret((secret or "").strip()),
-                    (note or "").strip(),
-                    status_val,
-                    source_val,
-                    now,
-                    now,
-                ),
+            entry_id, site_val, source_val = self._insert_vault_entry_in_conn(
+                conn,
+                site=site,
+                kind=kind,
+                label=label,
+                account=account,
+                secret=secret,
+                note=note,
+                status=status,
+                source=source,
             )
-        self.log_audit("vault", "create", {"entry_id": entry_id, "site": site_val, "source": source_val})
+            self._insert_audit_in_conn(conn, "vault", "create", {"entry_id": entry_id, "site": site_val, "source": source_val})
         created = self.get_vault_entry(entry_id)
         assert created is not None
         return created
@@ -2224,6 +2284,64 @@ class HostStateStore:
             ).fetchone()
         return self._format_document_row(row, include_body=True) if row else None
 
+    def _insert_document_in_conn(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        site: str,
+        title: str,
+        summary: str = "",
+        body_md: str = "",
+        tags: list[str] | None = None,
+        confidence: str = "medium",
+        source_run_id: str = "",
+        evidence: list[Any] | None = None,
+        now: float | None = None,
+    ) -> tuple[str, str]:
+        title_val = (title or "").strip()
+        summary_val = (summary or "").strip()
+        confidence_val = (confidence or "").strip() or "medium"
+        raw_site = (site or "").strip()
+        site_val = normalize_document_site(raw_site) if raw_site else ""
+        if not raw_site:
+            raise ValueError("文档站点不能为空，请填写有效域名（如 example.com）")
+        if not site_val:
+            raise ValueError("文档站点格式无效，请填写有效域名（如 example.com）")
+        if not title_val:
+            raise ValueError("文档标题不能为空")
+        if not (body_md or "").strip():
+            raise ValueError("文档正文不能为空")
+        if confidence_val not in self.CONFIDENCE_LEVELS:
+            raise ValueError(f"无效的置信度: {confidence_val}")
+        clean_tags = [str(t).strip() for t in (tags or []) if str(t).strip()]
+        field_errors = validate_document_fields(title=title_val, summary=summary_val, tags=clean_tags)
+        if field_errors:
+            raise ValueError("；".join(field_errors))
+        doc_id = f"doc_{uuid.uuid4().hex[:12]}"
+        ts = time.time() if now is None else now
+        conn.execute(
+            """
+            INSERT INTO research_documents (
+                id, site, title, summary, body_md, tags_json, version, confidence,
+                source_run_id, evidence_json, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)
+            """,
+            (
+                doc_id,
+                site_val,
+                title_val,
+                (summary or "").strip(),
+                body_md or "",
+                json.dumps(clean_tags, ensure_ascii=False),
+                confidence_val,
+                (source_run_id or "").strip(),
+                json.dumps(evidence or [], ensure_ascii=False),
+                ts,
+                ts,
+            ),
+        )
+        return doc_id, site_val
+
     def create_document(
         self,
         *,
@@ -2236,38 +2354,19 @@ class HostStateStore:
         source_run_id: str = "",
         evidence: list[Any] | None = None,
     ) -> dict[str, Any]:
-        title_val = (title or "").strip()
-        confidence_val = (confidence or "").strip() or "medium"
-        if not title_val:
-            raise ValueError("文档标题不能为空")
-        if confidence_val not in self.CONFIDENCE_LEVELS:
-            raise ValueError(f"无效的置信度: {confidence_val}")
-        clean_tags = [str(t).strip() for t in (tags or []) if str(t).strip()]
-        doc_id = f"doc_{uuid.uuid4().hex[:12]}"
-        now = time.time()
         with self._lock, self._connect() as conn:
-            conn.execute(
-                """
-                INSERT INTO research_documents (
-                    id, site, title, summary, body_md, tags_json, version, confidence,
-                    source_run_id, evidence_json, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)
-                """,
-                (
-                    doc_id,
-                    (site or "").strip(),
-                    title_val,
-                    (summary or "").strip(),
-                    body_md or "",
-                    json.dumps(clean_tags, ensure_ascii=False),
-                    confidence_val,
-                    (source_run_id or "").strip(),
-                    json.dumps(evidence or [], ensure_ascii=False),
-                    now,
-                    now,
-                ),
+            doc_id, site_val = self._insert_document_in_conn(
+                conn,
+                site=site,
+                title=title,
+                summary=summary,
+                body_md=body_md,
+                tags=tags,
+                confidence=confidence,
+                source_run_id=source_run_id,
+                evidence=evidence,
             )
-        self.log_audit("document", "create", {"doc_id": doc_id, "site": (site or "").strip()})
+            self._insert_audit_in_conn(conn, "document", "create", {"doc_id": doc_id, "site": site_val})
         created = self.get_document(doc_id)
         assert created is not None
         return created
@@ -2281,11 +2380,16 @@ class HostStateStore:
             if not row:
                 return None
 
-            next_site = str(patch["site"]).strip() if "site" in patch else str(row["site"])
+            raw_next_site = str(patch["site"]).strip() if "site" in patch else str(row["site"]).strip()
+            next_site = normalize_document_site(raw_next_site) if raw_next_site else ""
             next_title = str(patch["title"]).strip() if "title" in patch else str(row["title"])
             next_confidence = (
                 str(patch["confidence"]).strip() if "confidence" in patch else str(row["confidence"])
             )
+            if not raw_next_site:
+                raise ValueError("文档站点不能为空，请填写有效域名（如 example.com）")
+            if not next_site:
+                raise ValueError("文档站点格式无效，请填写有效域名（如 example.com）")
             if not next_title:
                 raise ValueError("文档标题不能为空")
             if next_confidence not in self.CONFIDENCE_LEVELS:
@@ -2293,6 +2397,8 @@ class HostStateStore:
 
             next_summary = str(patch["summary"]).strip() if "summary" in patch else str(row["summary"])
             next_body = str(patch["body_md"]) if "body_md" in patch else str(row["body_md"])
+            if not next_body.strip():
+                raise ValueError("文档正文不能为空")
             next_source_run = (
                 str(patch["source_run_id"]).strip() if "source_run_id" in patch else str(row["source_run_id"])
             )
@@ -2300,6 +2406,9 @@ class HostStateStore:
                 next_tags = [str(t).strip() for t in (patch["tags"] or []) if str(t).strip()]
             else:
                 next_tags = self._json_load(row["tags_json"], [])
+            field_errors = validate_document_fields(title=next_title, summary=next_summary, tags=next_tags)
+            if field_errors:
+                raise ValueError("；".join(field_errors))
             if "evidence" in patch:
                 next_evidence = list(patch["evidence"] or [])
             else:
@@ -2356,46 +2465,94 @@ class HostStateStore:
     def document_template(self, lang: str = "") -> str:
         if (lang or "").strip().lower().startswith("en"):
             return (
-                "# Research Document Template\n\n"
-                "## Site\n\n> Target domain, e.g. northstar.example\n\n"
-                "## Summary\n\n> One or two sentences summarizing the key findings.\n\n"
+                f"# {TEMPLATE_TITLE_EN}\n\n"
+                f"## Site\n\n> {TEMPLATE_SITE_EN}\n\n"
+                f"## Summary\n\n> {TEMPLATE_SUMMARY_EN}\n\n"
                 "## Key Details\n\n"
                 "- Account model / sign-in flow:\n"
-                "- Endpoints or entry points:\n"
-                "- Quotas or limits:\n\n"
+                "- Core endpoints & protocol mechanism:\n"
+                "- Quotas, thresholds, or limits:\n\n"
+                "## Core Code Implementation\n\n"
+                "```python\n"
+                "# Reusable core protocol / signing / reproduction snippet\n"
+                "# Reference vault IDs (e.g. vault_xxx) or placeholders (<API_KEY>), never plaintext secrets\n"
+                "```\n\n"
                 "## Steps\n\n"
                 "1. Step 1\n"
                 "2. Step 2\n\n"
                 "## Risks & Notes\n\n"
-                "- Reference vault entry IDs only; never paste plaintext secrets.\n\n"
-                "## Evidence\n\n"
-                "- Screenshots / response excerpts / reproduction commands\n\n"
+                "- Reference vault entry IDs only; never paste plaintext secrets or local /sandbox/... evidence paths.\n\n"
                 "## Confidence\n\n"
                 "low | medium | high (current: medium)\n"
             )
         return (
-            "# 调研档案模板\n\n"
-            "## 站点\n\n> 目标站点域名，例如 northstar.example\n\n"
-            "## 摘要\n\n> 一两句话说明核心结论。\n\n"
+            f"# {TEMPLATE_TITLE_ZH}\n\n"
+            f"## 站点\n\n> {TEMPLATE_SITE_ZH}\n\n"
+            f"## 摘要\n\n> {TEMPLATE_SUMMARY_ZH}\n\n"
             "## 关键信息\n\n"
             "- 账号体系 / 登录方式：\n"
-            "- 接口或页面入口：\n"
-            "- 额度或限制：\n\n"
+            "- 核心接口与协议机制：\n"
+            "- 额度、门槛或限制：\n\n"
+            "## 核心代码实现\n\n"
+            "```python\n"
+            "# 可复用的核心协议调用 / 签名 / 复现代码片段\n"
+            "# 凭据仅使用占位符（如 <API_KEY>）或保险库 ID（vault_xxx），禁止明文\n"
+            "```\n\n"
             "## 操作步骤\n\n"
             "1. 步骤一\n"
             "2. 步骤二\n\n"
             "## 风险与备注\n\n"
-            "- 敏感凭据只登记保险库条目 ID，不写明文。\n\n"
-            "## 证据\n\n"
-            "- 截图 / 响应片段 / 复现命令\n\n"
+            "- 仅写关键分析与结论；凭据只登记保险库条目 ID，不写明文，不留存 `/sandbox/...` 本地证据路径。\n\n"
             "## 置信度\n\n"
             "low | medium | high（当前：medium）\n"
         )
 
     # --- Approval Proposals (Agent 只能提案，批准后由用户落库) ---
     @staticmethod
-    def _proposal_hash(kind: str, payload_json: str, secret_enc: str) -> str:
-        return hashlib.sha256(f"{kind}\n{payload_json}\n{secret_enc}".encode("utf-8")).hexdigest()
+    def _normalize_tags(raw: Any) -> list[str]:
+        """Normalize document tags from list, JSON array string, or delimited string into `list[str]`."""
+        if raw is None:
+            return []
+        items: list[str]
+        if isinstance(raw, str):
+            text = raw.strip()
+            if not text:
+                return []
+            if text.startswith("[") and text.endswith("]"):
+                try:
+                    parsed = json.loads(text)
+                    items = [str(v) for v in parsed] if isinstance(parsed, list) else [text]
+                except ValueError:
+                    items = re.split(r"[,，、;；]+", text)
+            else:
+                items = re.split(r"[,，、;；]+", text)
+        elif isinstance(raw, (list, tuple, set)):
+            items = [str(v) for v in raw]
+        else:
+            items = [str(raw)]
+
+        clean: list[str] = []
+        seen: set[str] = set()
+        for item in items:
+            for part in re.split(r"[,，、;；]+", item):
+                tag = part.strip().lstrip("#").strip("`\"' ")
+                if tag and tag.lower() not in seen:
+                    seen.add(tag.lower())
+                    clean.append(tag)
+        return clean
+
+    @staticmethod
+    def _proposal_hash(
+        kind: str,
+        payload_json: str,
+        secret_enc: str,
+        *,
+        title: str = "",
+        site: str = "",
+        summary: str = "",
+    ) -> str:
+        raw = "\n".join((kind, title, site, summary, payload_json, secret_enc))
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
     def _format_proposal(self, row: Any) -> dict[str, Any]:
         d = dict(row)
@@ -2429,7 +2586,26 @@ class HostStateStore:
             raise ValueError(f"无效的提案类型: {kind_val}")
         if not title_val:
             raise ValueError("提案标题不能为空")
-        clean_payload = payload if isinstance(payload, dict) else {}
+        clean_payload = dict(payload) if isinstance(payload, dict) else {}
+        site_val = (site or "").strip()
+        summary_val = (summary or "").strip()
+        if kind_val == "document":
+            if not summary_val and "summary" in clean_payload:
+                summary_val = str(clean_payload.get("summary") or "").strip()
+            if not site_val and "site" in clean_payload:
+                site_val = str(clean_payload.get("site") or "").strip()
+            clean_tags = self._normalize_tags(clean_payload.get("tags")) if "tags" in clean_payload else []
+            field_errors = validate_document_fields(title=title_val, summary=summary_val, tags=clean_tags)
+            if field_errors:
+                raise ValueError("；".join(field_errors))
+            # Single source of truth: keep row columns and payload JSON strictly synchronized.
+            clean_payload["title"] = title_val
+            clean_payload["site"] = site_val
+            clean_payload["summary"] = summary_val
+            if "tags" in clean_payload:
+                clean_payload["tags"] = clean_tags
+            if "evidence" in clean_payload and not isinstance(clean_payload.get("evidence"), list):
+                clean_payload["evidence"] = []
         payload_json = json.dumps(clean_payload, ensure_ascii=False, sort_keys=True)
         secret_enc = self.encrypt_secret((secret or "").strip())
         proposal_id = f"prop_{uuid.uuid4().hex[:12]}"
@@ -2446,13 +2622,20 @@ class HostStateStore:
                     proposal_id,
                     kind_val,
                     title_val,
-                    (site or "").strip(),
-                    (summary or "").strip(),
+                    site_val,
+                    summary_val,
                     (agent_label or "").strip() or "Agent",
                     (run_id or "").strip(),
                     payload_json,
                     secret_enc,
-                    self._proposal_hash(kind_val, payload_json, secret_enc),
+                    self._proposal_hash(
+                        kind_val,
+                        payload_json,
+                        secret_enc,
+                        title=title_val,
+                        site=site_val,
+                        summary=summary_val,
+                    ),
                     now,
                     now,
                 ),
@@ -2521,35 +2704,83 @@ class HostStateStore:
         }
 
     def update_proposal(
-        self, proposal_id: str, payload: dict[str, Any], summary: str = ""
+        self,
+        proposal_id: str,
+        payload: dict[str, Any],
+        summary: str | None = None,
+        *,
+        expected_hash: str | None = None,
     ) -> dict[str, Any]:
-        clean_payload = payload if isinstance(payload, dict) else {}
-        payload_json = json.dumps(clean_payload, ensure_ascii=False, sort_keys=True)
-        with self._lock, self._connect() as conn:
+        with self._lock, self._connect(immediate=True) as conn:
             row = conn.execute(
-                "SELECT kind, secret_enc, status, summary FROM approval_proposals WHERE id = ?",
+                "SELECT kind, title, site, secret_enc, content_hash, status, summary FROM approval_proposals WHERE id = ?",
                 (proposal_id,),
             ).fetchone()
             if not row:
                 raise KeyError(proposal_id)
             if str(row["status"]) != "pending":
                 raise ValueError("该提案已处理，无法再编辑")
-            next_summary = summary.strip() if summary.strip() else str(row["summary"])
-            conn.execute(
+            current_hash = str(row["content_hash"])
+            if expected_hash is not None and not hmac.compare_digest(current_hash, str(expected_hash or "")):
+                raise ValueError("提案内容已变更，请刷新后重新核对")
+            kind_val = str(row["kind"])
+            clean_payload = dict(payload) if isinstance(payload, dict) else {}
+            next_title = (
+                str(clean_payload.get("title") or "").strip()
+                if kind_val == "document"
+                else str(clean_payload.get("label") or "").strip()
+            ) or str(row["title"])
+            next_site = str(clean_payload.get("site") or "").strip() or str(row["site"])
+            # Distinguish an explicitly cleared summary ("") from an omitted field (None / key absent),
+            # and keep row summary + payload["summary"] strictly synchronized as one source of truth.
+            if summary is not None:
+                next_summary = summary.strip()
+            elif kind_val == "document" and "summary" in clean_payload:
+                next_summary = str(clean_payload.get("summary") or "").strip()
+            else:
+                next_summary = str(row["summary"])
+            if kind_val == "document":
+                clean_tags = self._normalize_tags(clean_payload.get("tags")) if "tags" in clean_payload else []
+                field_errors = validate_document_fields(title=next_title, summary=next_summary, tags=clean_tags)
+                if field_errors:
+                    raise ValueError("；".join(field_errors))
+                if "tags" in clean_payload:
+                    clean_payload["tags"] = clean_tags
+                if "evidence" in clean_payload and not isinstance(clean_payload.get("evidence"), list):
+                    clean_payload["evidence"] = []
+                clean_payload["title"] = next_title
+                clean_payload["site"] = next_site
+                clean_payload["summary"] = next_summary
+            payload_json = json.dumps(clean_payload, ensure_ascii=False, sort_keys=True)
+            next_hash = self._proposal_hash(
+                kind_val,
+                payload_json,
+                str(row["secret_enc"]),
+                title=next_title,
+                site=next_site,
+                summary=next_summary,
+            )
+            now = time.time()
+            cur = conn.execute(
                 """
                 UPDATE approval_proposals
-                SET payload_json = ?, summary = ?, content_hash = ?, updated_at = ?
-                WHERE id = ?
+                SET title = ?, site = ?, payload_json = ?, summary = ?, content_hash = ?, updated_at = ?
+                WHERE id = ? AND status = 'pending' AND content_hash = ?
                 """,
                 (
+                    next_title,
+                    next_site,
                     payload_json,
                     next_summary,
-                    self._proposal_hash(str(row["kind"]), payload_json, str(row["secret_enc"])),
-                    time.time(),
+                    next_hash,
+                    now,
                     proposal_id,
+                    current_hash,
                 ),
             )
-        self.log_audit("approval", "update", {"proposal_id": proposal_id})
+            if cur.rowcount != 1:
+                raise ValueError("提案内容已变更，请刷新后重新核对")
+            self._insert_audit_in_conn(conn, "approval", "update", {"proposal_id": proposal_id}, ts=now)
         updated = self.get_proposal(proposal_id)
         assert updated is not None
         return updated
@@ -2557,8 +2788,11 @@ class HostStateStore:
     def approve_proposal(
         self, proposal_id: str, *, expected_hash: str, note: str = ""
     ) -> dict[str, Any]:
-        # 先在只读事务里校验，再放开连接执行落库（写入会另开事务，避免嵌套持锁超时）。
-        with self._lock, self._connect() as conn:
+        # Acquire SQLite write lock upfront (`BEGIN IMMEDIATE`) before reading the proposal so
+        # concurrent connections cannot modify the proposal between SELECT and COMMIT.
+        run_id_to_scrub = ""
+        kind_val = ""
+        with self._lock, self._connect(immediate=True) as conn:
             row = conn.execute(
                 "SELECT * FROM approval_proposals WHERE id = ?",
                 (proposal_id,),
@@ -2567,80 +2801,106 @@ class HostStateStore:
                 raise KeyError(proposal_id)
             if str(row["status"]) != "pending":
                 raise ValueError("该提案已处理，无法重复批准")
-            if not hmac.compare_digest(str(row["content_hash"]), str(expected_hash or "")):
+            current_hash = str(row["content_hash"])
+            if not hmac.compare_digest(current_hash, str(expected_hash or "")):
                 raise ValueError("提案内容已变更，请刷新后重新核对")
 
-        kind_val = str(row["kind"])
-        payload = self._json_load(row["payload_json"], {})
-        if kind_val == "document":
-            doc = self.create_document(
-                site=str(payload.get("site") or row["site"] or ""),
-                title=str(payload.get("title") or row["title"]),
-                summary=str(payload.get("summary") or row["summary"] or ""),
-                body_md=str(payload.get("body_md") or ""),
-                tags=[str(t) for t in (payload.get("tags") or [])],
-                confidence=str(payload.get("confidence") or "medium"),
-                source_run_id=str(row["run_id"] or ""),
-                evidence=list(payload.get("evidence") or []),
-            )
-            target_id = str(doc["id"])
-        elif kind_val == "credential":
-            secret_plain = self.decrypt_secret(str(row["secret_enc"] or ""))
-            if not secret_plain:
-                raise ValueError("凭据提案缺少密钥内容")
-            entry = self.create_vault_entry(
-                site=str(payload.get("site") or row["site"] or ""),
-                kind=str(payload.get("kind") or "account"),
-                label=str(payload.get("label") or row["title"]),
-                account=str(payload.get("account") or ""),
-                secret=secret_plain,
-                note=str(payload.get("note") or ""),
-                status=str(payload.get("status") or "active"),
-                source="agent",
-            )
-            target_id = str(entry["id"])
-        else:
-            raise ValueError(f"无效的提案类型: {kind_val}")
-
-        with self._lock, self._connect() as conn:
+            kind_val = str(row["kind"])
+            payload = self._json_load(row["payload_json"], {})
             now = time.time()
-            conn.execute(
+
+            if kind_val == "document":
+                raw_evidence = payload.get("evidence")
+                # Row summary & payload["summary"] are kept synchronized on create/update;
+                # prefer row["summary"] as the canonical reviewed summary when present.
+                doc_summary = str(row["summary"] or "").strip()
+                target_id, doc_site = self._insert_document_in_conn(
+                    conn,
+                    site=str(payload.get("site") or row["site"] or ""),
+                    title=str(payload.get("title") or row["title"]),
+                    summary=doc_summary,
+                    body_md=str(payload.get("body_md") or ""),
+                    tags=self._normalize_tags(payload.get("tags")),
+                    confidence=str(payload.get("confidence") or "medium"),
+                    source_run_id=str(row["run_id"] or ""),
+                    evidence=list(raw_evidence) if isinstance(raw_evidence, list) else [],
+                    now=now,
+                )
+                self._insert_audit_in_conn(conn, "document", "create", {"doc_id": target_id, "site": doc_site}, ts=now)
+            elif kind_val == "credential":
+                secret_plain = self.decrypt_secret(str(row["secret_enc"] or ""))
+                if not secret_plain:
+                    raise ValueError("凭据提案缺少密钥内容")
+                target_id, entry_site, entry_source = self._insert_vault_entry_in_conn(
+                    conn,
+                    site=str(payload.get("site") or row["site"] or ""),
+                    kind=str(payload.get("kind") or "account"),
+                    label=str(payload.get("label") or row["title"]),
+                    account=str(payload.get("account") or ""),
+                    secret=secret_plain,
+                    note=str(payload.get("note") or ""),
+                    status=str(payload.get("status") or "active"),
+                    source="agent",
+                    now=now,
+                )
+                self._insert_audit_in_conn(
+                    conn, "vault", "create", {"entry_id": target_id, "site": entry_site, "source": entry_source}, ts=now
+                )
+                run_id_to_scrub = str(row["run_id"] or "").strip()
+            else:
+                raise ValueError(f"无效的提案类型: {kind_val}")
+
+            cur = conn.execute(
                 """
                 UPDATE approval_proposals
                 SET status = 'approved', target_id = ?, review_note = ?, updated_at = ?, reviewed_at = ?
-                WHERE id = ?
+                WHERE id = ? AND status = 'pending' AND content_hash = ?
                 """,
-                (target_id, (note or "").strip(), now, now, proposal_id),
+                (target_id, (note or "").strip(), now, now, proposal_id, current_hash),
             )
-        self.log_audit(
-            "approval", "approve", {"proposal_id": proposal_id, "kind": kind_val, "target_id": target_id}
-        )
-        if kind_val == "credential" and str(row["run_id"] or "").strip():
-            self.scrub_vault_secrets_from_runs([str(row["run_id"]).strip()])
+            if cur.rowcount != 1:
+                raise ValueError("提案内容已变更，请刷新后重新核对")
+            self._insert_audit_in_conn(
+                conn,
+                "approval",
+                "approve",
+                {"proposal_id": proposal_id, "kind": kind_val, "target_id": target_id},
+                ts=now,
+            )
+
+        if kind_val == "credential" and run_id_to_scrub:
+            self.scrub_vault_secrets_from_runs([run_id_to_scrub])
         approved = self.get_proposal(proposal_id)
         assert approved is not None
         return approved
 
-    def reject_proposal(self, proposal_id: str, *, note: str = "") -> dict[str, Any]:
-        with self._lock, self._connect() as conn:
+    def reject_proposal(
+        self, proposal_id: str, *, note: str = "", expected_hash: str | None = None
+    ) -> dict[str, Any]:
+        with self._lock, self._connect(immediate=True) as conn:
             row = conn.execute(
-                "SELECT status FROM approval_proposals WHERE id = ?",
+                "SELECT status, content_hash FROM approval_proposals WHERE id = ?",
                 (proposal_id,),
             ).fetchone()
             if not row:
                 raise KeyError(proposal_id)
             if str(row["status"]) != "pending":
                 raise ValueError("该提案已处理，无法重复驳回")
+            current_hash = str(row["content_hash"])
+            if expected_hash is not None and not hmac.compare_digest(current_hash, str(expected_hash or "")):
+                raise ValueError("提案内容已变更，请刷新后重新核对")
             now = time.time()
-            conn.execute(
+            cur = conn.execute(
                 """
                 UPDATE approval_proposals
                 SET status = 'rejected', review_note = ?, updated_at = ?, reviewed_at = ?
-                WHERE id = ?
+                WHERE id = ? AND status = 'pending' AND content_hash = ?
                 """,
-                ((note or "").strip(), now, now, proposal_id),
+                ((note or "").strip(), now, now, proposal_id, current_hash),
             )
-        self.log_audit("approval", "reject", {"proposal_id": proposal_id})
+            if cur.rowcount != 1:
+                raise ValueError("提案内容已变更，请刷新后重新核对")
+            self._insert_audit_in_conn(conn, "approval", "reject", {"proposal_id": proposal_id}, ts=now)
         rejected = self.get_proposal(proposal_id)
         assert rejected is not None
         return rejected

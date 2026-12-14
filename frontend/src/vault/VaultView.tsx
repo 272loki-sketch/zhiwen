@@ -1,10 +1,10 @@
 import { tr } from "@/i18n";
 import { bilingual } from "@/i18n/locale";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Eye, Lock, Pencil, Plus, RefreshCw, Search, Trash2 } from "lucide-react";
 import { ApiError, del, get, listOf, patch, post } from "@/lib/api";
 import type { VaultEntry } from "@/lib/types";
-import { fmtDay } from "@/lib/format";
+import { copyAsyncText, copyText, fmtDay } from "@/lib/format";
 import { toast } from "@/stores/toast";
 import { Button, EmptyState, IconButton, Input, Pill, Segment, Textarea } from "@/components/ui/primitives";
 import { Dialog, useConfirm } from "@/components/ui/Dialog";
@@ -52,8 +52,17 @@ export function VaultView() {
   const [form, setForm] = useState<FormState | null>(null);
   const [saving, setSaving] = useState(false);
   const [reviewId, setReviewId] = useState("");
+  const [copyingId, setCopyingId] = useState("");
+  const [copiedId, setCopiedId] = useState("");
+  const copiedTimerRef = useRef<number | null>(null);
   const secret = useSecretReveal();
   const { confirm, confirmNode } = useConfirm();
+
+  useEffect(() => {
+    return () => {
+      if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current);
+    };
+  }, []);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -109,6 +118,43 @@ export function VaultView() {
       toast(tr("已显示密钥，8 秒后自动隐藏"));
     } catch (err) {
       toast(err instanceof ApiError ? err.detail : tr("密钥读取失败"), true);
+    }
+  };
+
+  const copySecret = async (entry: VaultEntry) => {
+    if (copyingId) return;
+    const alreadyShown = secret.shown[entry.id];
+    setCopyingId(entry.id);
+    try {
+      let ok = false;
+      if (typeof alreadyShown === "string") {
+        ok = await copyText(alreadyShown);
+      } else {
+        ok = await copyAsyncText(async () => {
+          const data = await post<{ entry?: VaultEntry; secret?: string }>(
+            `/api/vault/entries/${encodeURIComponent(entry.id)}/reveal`,
+            { confirm: true, purpose: "copy" }
+          );
+          const revealed = data?.secret ?? (data?.entry as Record<string, unknown> | undefined)?.secret;
+          const value = String(revealed ?? "");
+          if (!value) throw new Error(tr("该条目密钥为空"));
+          return value;
+        });
+      }
+      if (!ok) {
+        toast(tr("复制失败，请检查浏览器剪贴板权限"), true);
+        return;
+      }
+      setCopiedId(entry.id);
+      if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current);
+      copiedTimerRef.current = window.setTimeout(() => {
+        setCopiedId((cur) => (cur === entry.id ? "" : cur));
+      }, 1800);
+      toast(typeof alreadyShown === "string" ? tr("已复制密钥") : tr("已复制密钥（未显示明文）"));
+    } catch (err) {
+      toast(err instanceof ApiError ? err.detail : err instanceof Error ? err.message : tr("密钥读取失败"), true);
+    } finally {
+      setCopyingId("");
     }
   };
 
@@ -299,10 +345,10 @@ export function VaultView() {
         <div className="min-w-0 overflow-auto rounded-[9px] border border-line bg-panel">
           <table className="w-full table-fixed border-collapse text-left" style={{ minWidth: 680 }}>
             <colgroup>
-              <col style={{ width: "30%" }} />
+              <col style={{ width: "28%" }} />
               <col style={{ width: 68 }} />
-              <col style={{ width: "24%" }} />
-              <col style={{ width: 116 }} />
+              <col style={{ width: "23%" }} />
+              <col style={{ width: 146 }} />
               <col style={{ width: 74 }} />
               <col style={{ width: 64 }} />
               <col style={{ width: 80 }} />
@@ -362,6 +408,9 @@ export function VaultView() {
                         secondsLeft={secret.remaining[entry.id]}
                         onReveal={() => reveal(entry)}
                         onHide={() => secret.hide(entry.id)}
+                        onCopy={() => void copySecret(entry)}
+                        copied={copiedId === entry.id}
+                        copying={copyingId === entry.id}
                         label={tr("{0}的密钥", entry.label || tr("凭据"))}
                       />
                     </td>

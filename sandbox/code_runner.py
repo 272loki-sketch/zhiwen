@@ -12,9 +12,19 @@ from pathlib import Path
 from typing import Any
 
 from .log_utils import log_exception
-from .path_guard import SANDBOX_ROOT, resolve_output_path, resolve_sandbox_path, session_tmp_dir
+from .path_guard import (
+    SANDBOX_ROOT,
+    SESSION_KEY_SEP,
+    normalize_session_id,
+    normalize_session_key,
+    parse_session_key,
+    resolve_output_path,
+    resolve_sandbox_path,
+    session_matches_scope,
+    session_tmp_dir,
+)
 
-ACTIVE_PYTHON_PROCS: dict[asyncio.subprocess.Process, str] = {}
+ACTIVE_PYTHON_PROCS: dict[asyncio.subprocess.Process, tuple[str, str]] = {}
 
 
 def _kill_process_group(proc: asyncio.subprocess.Process) -> None:
@@ -30,14 +40,26 @@ def _kill_process_group(proc: asyncio.subprocess.Process) -> None:
             log_exception("_kill_process_group: kill fallback", exc2)
 
 
-async def abort_active_python_procs(session_id: str = "") -> int:
-    """Immediately kill active Python script subprocess groups (scoped by session_id or child prefix if given)."""
-    target_sid = (session_id or "").strip()
-    procs = [
-        proc
-        for proc, sid in list(ACTIVE_PYTHON_PROCS.items())
-        if not target_sid or sid == target_sid or sid.startswith(f"{target_sid}__")
-    ]
+async def abort_active_python_procs(session_id: str = "", *, run_id: str = "") -> int:
+    """Immediately kill active Python script subprocess groups scoped by exact `run_id` or `session_id`."""
+    raw_run = (run_id or "").strip()
+    raw_sid = (session_id or "").strip()
+    sid_has_browser = SESSION_KEY_SEP in raw_sid
+    target_run = normalize_session_id(raw_run) if raw_run else ""
+    target_sid = normalize_session_key(raw_sid) if raw_sid else ""
+    scope_run = normalize_session_id(raw_sid) if (raw_sid and not sid_has_browser) else ""
+    procs: list[asyncio.subprocess.Process] = []
+    for proc, (proc_sid, proc_run) in list(ACTIVE_PYTHON_PROCS.items()):
+        if not target_run and not target_sid:
+            procs.append(proc)
+        elif target_run and (proc_run == target_run or session_matches_scope(proc_sid, target_run)):
+            procs.append(proc)
+        elif target_sid and (
+            (proc_sid == target_sid)
+            if sid_has_browser
+            else (proc_run == scope_run or session_matches_scope(proc_sid, scope_run))
+        ):
+            procs.append(proc)
     killed = 0
     for proc in procs:
         if proc.returncode is None:
@@ -62,11 +84,17 @@ async def run_python_script(
     proxy_url: str = "",
     timeout_sec: float = 60.0,
     session_id: str = "",
+    task_id: str = "",
+    browser_id: str = "",
 ) -> dict[str, Any]:
-    work_dir = session_tmp_dir(session_id)
+    norm_sid = normalize_session_key(session_id) if session_id else ""
+    parsed_run, parsed_bid = parse_session_key(norm_sid) if norm_sid else ("", "")
+    fs_task = normalize_session_id(task_id) if (task_id or "").strip() else parsed_run
+    eff_browser = (browser_id or "").strip() or ("" if parsed_bid == "default" else parsed_bid)
+    work_dir = session_tmp_dir(fs_task, browser_id=eff_browser)
 
     if script_path:
-        target_file = resolve_output_path(script_path, session_id)
+        target_file = resolve_output_path(script_path, fs_task, browser_id=eff_browser)
         if not target_file.is_file():
             raise FileNotFoundError(f"Script not found in sandbox: {target_file}")
     else:
@@ -106,7 +134,7 @@ async def run_python_script(
         stderr=asyncio.subprocess.PIPE,
         start_new_session=True,
     )
-    ACTIVE_PYTHON_PROCS[proc] = (session_id or "").strip()
+    ACTIVE_PYTHON_PROCS[proc] = (norm_sid, fs_task)
     timed_out = False
     try:
         stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=min(max(timeout_sec, 1.0), 300.0))

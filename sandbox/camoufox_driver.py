@@ -100,7 +100,11 @@ def get_camoufox_runtime_info() -> dict[str, Any]:
 
 from .path_guard import (
     SANDBOX_ROOT,
+    SESSION_KEY_SEP,
+    normalize_browser_subdir,
     normalize_session_id,
+    normalize_session_key,
+    parse_session_key,
     resolve_sandbox_path,
     session_artifact_dir,
     session_matches_scope,
@@ -188,12 +192,18 @@ def _safe_rel_asset_path(url: str, content_type: str) -> Path | None:
 class LiveArtifactCollector:
     """Incrementally records valid HAR 1.2 traffic and archives JS/SourceMap/WASM files for REA."""
 
-    def __init__(self, capture_id: str, session_id: str = "") -> None:
+    def __init__(self, capture_id: str, session_id: str = "", *, browser_id: str = "") -> None:
         self.capture_id = re.sub(r"[^a-zA-Z0-9._-]", "_", capture_id or f"run_{int(time.time())}")
-        self.session_id = normalize_session_id(session_id) if session_id else ""
+        if (session_id or "").strip():
+            parsed_run, parsed_bid = parse_session_key(session_id)
+            self.session_id = parsed_run
+            self.browser_id = (browser_id or "").strip() or ("" if parsed_bid == "default" else parsed_bid)
+        else:
+            self.session_id = ""
+            self.browser_id = (browser_id or "").strip()
         if self.session_id:
-            # Artifacts live under this task's own folder: /sandbox/artifacts/run_<id>/<capture_id>/
-            self.base_dir = session_artifact_dir(self.session_id, self.capture_id)
+            # Artifacts live under this task's own folder: /sandbox/artifacts/run_<id>[/browsers/<browser_id>]/<capture_id>/
+            self.base_dir = session_artifact_dir(self.session_id, self.capture_id, browser_id=self.browser_id)
         else:
             self.base_dir = resolve_sandbox_path(SANDBOX_ROOT / "artifacts" / self.capture_id)
         self.bundle_dir = self.base_dir / "web_bundle"
@@ -329,6 +339,10 @@ class LiveArtifactCollector:
         """Atomically write network.har and manifest.json so REA can inspect immediately."""
         if self._tasks:
             await asyncio.wait(list(self._tasks), timeout=3.0)
+
+        # Ensure artifact dirs still exist if an earlier completed turn auto-cleaned intermediates.
+        self.base_dir.mkdir(parents=True, exist_ok=True)
+        self.bundle_dir.mkdir(parents=True, exist_ok=True)
 
         har_doc = {
             "log": {
@@ -541,8 +555,18 @@ class _SessionDisplay:
 class CamoufoxManager:
     """Controls an isolated live Camoufox browser process on its own virtual display with GeoIP alignment."""
 
-    def __init__(self, session_id: str = "default", display: _SessionDisplay | None = None) -> None:
-        self.session_id = normalize_session_id(session_id)
+    def __init__(
+        self,
+        session_id: str = "default",
+        display: _SessionDisplay | None = None,
+        *,
+        run_id: str = "",
+        browser_id: str = "",
+    ) -> None:
+        self.session_id = normalize_session_key(session_id)
+        parsed_run, parsed_bid = parse_session_key(self.session_id)
+        self.run_id = normalize_session_id(run_id) if (run_id or "").strip() else parsed_run
+        self.browser_id = normalize_browser_subdir(browser_id) or (parsed_bid or "default")
         self.display = display or _SessionDisplay(99, 5900, managed=False)
         self._lock = asyncio.Lock()
         self._camoufox_cm: Any = None
@@ -562,6 +586,8 @@ class CamoufoxManager:
         running = self._page is not None and not self._page.is_closed()
         return {
             "session_id": self.session_id,
+            "run_id": self.run_id,
+            "browser_id": self.browser_id,
             "running": running,
             "display": self.display.display_str,
             "vnc_port": self.display.vnc_port,
@@ -582,6 +608,8 @@ class CamoufoxManager:
         geo_profile: dict[str, Any] | None = None,
         capture_id: str = "",
         block_heavy_media: bool = False,
+        task_id: str = "",
+        browser_id: str = "",
     ) -> dict[str, Any]:
         async with self._lock:
             self.touch()
@@ -648,8 +676,12 @@ class CamoufoxManager:
                 self._browser = None
                 self._context = launched_obj
 
-            cid = capture_id or f"{self.session_id}_{int(time.time())}"
-            self._collector = LiveArtifactCollector(cid, self.session_id)
+            if task_id:
+                self.run_id = normalize_session_id(task_id)
+            if browser_id:
+                self.browser_id = normalize_browser_subdir(browser_id) or "default"
+            cid = capture_id or f"{self.run_id}_{self.browser_id}_{int(time.time())}"
+            self._collector = LiveArtifactCollector(cid, self.run_id, browser_id=self.browser_id)
             self._collector.attach(self._context)
 
             if block_heavy_media:
@@ -986,7 +1018,7 @@ class CamoufoxSessionPool:
         self._used_displays: set[int] = set()
 
     def _allocate_display_for(self, sid: str) -> _SessionDisplay:
-        if sid == "default":
+        if sid in ("default", "default::default"):
             return _SessionDisplay(99, 5900, managed=False)
         for d in self._display_pool:
             # Another process (e.g. a one-off driver script) may already own this display;
@@ -1000,11 +1032,17 @@ class CamoufoxSessionPool:
         if disp.managed:
             self._used_displays.discard(disp.display_num)
 
-    async def get_or_create(self, session_id: str = "") -> CamoufoxManager:
-        sid = normalize_session_id(session_id)
+    async def get_or_create(
+        self, session_id: str = "", *, run_id: str = "", browser_id: str = ""
+    ) -> CamoufoxManager:
+        sid = normalize_session_key(session_id)
         async with self._pool_lock:
             existing = self.sessions.get(sid)
             if existing is not None:
+                if (run_id or "").strip():
+                    existing.run_id = normalize_session_id(run_id)
+                if (browser_id or "").strip():
+                    existing.browser_id = normalize_browser_subdir(browser_id) or "default"
                 existing.touch()
                 return existing
 
@@ -1019,31 +1057,35 @@ class CamoufoxSessionPool:
                         self._release_display(victim.display)
 
             disp = self._allocate_display_for(sid)
-            mgr = CamoufoxManager(session_id=sid, display=disp)
+            mgr = CamoufoxManager(session_id=sid, display=disp, run_id=run_id, browser_id=browser_id)
             self.sessions[sid] = mgr
             return mgr
 
     def get_existing(self, session_id: str = "") -> CamoufoxManager | None:
-        sid = normalize_session_id(session_id)
+        sid = normalize_session_key(session_id)
         return self.sessions.get(sid)
 
     def get_vnc_port(self, session_id: str = "") -> int:
-        sid = normalize_session_id(session_id)
+        sid = normalize_session_key(session_id)
         mgr = self.sessions.get(sid)
         if mgr is not None and mgr.display.is_ready:
             return mgr.display.vnc_port
         return 5900
 
     def status(self, session_id: str = "") -> dict[str, Any]:
-        sid = normalize_session_id(session_id)
+        sid = normalize_session_key(session_id)
         mgr = self.sessions.get(sid)
         if mgr is not None:
             return mgr.status()
+        parsed_run, parsed_bid = parse_session_key(sid)
+        is_def = sid in ("default", "default::default")
         return {
             "session_id": sid,
+            "run_id": parsed_run,
+            "browser_id": parsed_bid,
             "running": False,
-            "display": ":99" if sid == "default" else "",
-            "vnc_port": 5900 if sid == "default" else 0,
+            "display": ":99" if is_def else "",
+            "vnc_port": 5900 if is_def else 0,
             "current_url": "",
             "current_title": "",
             "screen_resolution": "1440x900",
@@ -1067,11 +1109,18 @@ class CamoufoxSessionPool:
         base["active_sessions_count"] = len(running_mgrs)
         return base
 
-    async def close_session(self, session_id: str = "", *, include_children: bool = False) -> list[str]:
-        sid = normalize_session_id(session_id)
+    async def close_session(
+        self, session_id: str = "", *, run_id: str = "", include_children: bool = False
+    ) -> list[str]:
+        sid = normalize_session_key(session_id)
+        target_run = normalize_session_id(run_id) if (run_id or "").strip() else parse_session_key(sid)[0]
         async with self._pool_lock:
             if include_children:
-                target_keys = [k for k in list(self.sessions.keys()) if session_matches_scope(k, sid)]
+                target_keys = [
+                    k
+                    for k, mgr in list(self.sessions.items())
+                    if mgr.run_id == target_run or session_matches_scope(k, target_run)
+                ]
             else:
                 target_keys = [sid] if sid in self.sessions else []
             mgrs = [(k, self.sessions.pop(k)) for k in target_keys]
@@ -1097,12 +1146,25 @@ class CamoufoxSessionPool:
             finally:
                 self._release_display(mgr.display)
 
-    async def abort_inflight_navigation(self, session_id: str = "") -> bool:
-        raw = (session_id or "").strip()
-        if raw:
+    async def abort_inflight_navigation(self, session_id: str = "", *, run_id: str = "") -> bool:
+        raw_run = (run_id or "").strip()
+        raw_sid = (session_id or "").strip()
+        if raw_run:
+            target_run = normalize_session_id(raw_run)
             stopped = False
             for k, mgr in list(self.sessions.items()):
-                if session_matches_scope(k, raw):
+                if mgr.run_id == target_run or session_matches_scope(k, target_run):
+                    if await mgr.abort_inflight_navigation():
+                        stopped = True
+            return stopped
+        if raw_sid:
+            sid_has_browser = SESSION_KEY_SEP in raw_sid
+            target_sid = normalize_session_key(raw_sid)
+            scope_run = normalize_session_id(raw_sid) if not sid_has_browser else ""
+            stopped = False
+            for k, mgr in list(self.sessions.items()):
+                matched = (k == target_sid) if sid_has_browser else (mgr.run_id == scope_run or session_matches_scope(k, scope_run))
+                if matched:
                     if await mgr.abort_inflight_navigation():
                         stopped = True
             return stopped

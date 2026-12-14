@@ -11,7 +11,10 @@ from urllib.parse import urlsplit
 import httpx
 
 from .path_guard import (
+    make_session_key,
     normalize_session_id,
+    normalize_session_key,
+    parse_session_key,
     resolve_artifact_target,
     resolve_sandbox_path,
     session_matches_scope,
@@ -58,26 +61,39 @@ class ProtocolHttpSessionPool:
 
     def __init__(self) -> None:
         self._jars: dict[str, httpx.Cookies] = {}
+        self._jar_owners: dict[str, str] = {}
 
-    def clear_session(self, session_id: str, *, include_children: bool = False) -> list[str]:
-        sid = normalize_session_id(session_id)
+    def clear_session(self, session_id: str, *, run_id: str = "", include_children: bool = False) -> list[str]:
+        sid = normalize_session_key(session_id)
+        target_run = normalize_session_id(run_id) if (run_id or "").strip() else parse_session_key(sid)[0]
         if include_children:
-            keys = [k for k in list(self._jars.keys()) if session_matches_scope(k, sid)]
+            keys = [
+                k
+                for k in list(self._jars.keys())
+                if self._jar_owners.get(k) == target_run or session_matches_scope(k, target_run)
+            ]
         else:
             keys = [sid] if sid in self._jars else []
         for k in keys:
             self._jars.pop(k, None)
+            self._jar_owners.pop(k, None)
         return keys
 
-    def _get_jar(self, sid: str, *, reset: bool = False) -> httpx.Cookies:
+    def _get_jar(self, sid: str, *, reset: bool = False, owner_run_id: str = "") -> httpx.Cookies:
         if reset or sid not in self._jars:
             self._jars[sid] = httpx.Cookies()
+        if owner_run_id:
+            self._jar_owners[sid] = owner_run_id
+        elif sid not in self._jar_owners:
+            self._jar_owners[sid] = parse_session_key(sid)[0]
         return self._jars[sid]
 
     async def request(
         self,
         *,
         session_id: str = "",
+        task_id: str = "",
+        browser_id: str = "",
         method: str = "GET",
         url: str,
         headers: dict[str, str] | None = None,
@@ -91,7 +107,10 @@ class ProtocolHttpSessionPool:
         save_to_path: str = "",
         timeout_sec: float = 25.0,
     ) -> dict[str, Any]:
-        sid = normalize_session_id(session_id)
+        sid = normalize_session_key(session_id) if (session_id or "").strip() else make_session_key(task_id, browser_id)
+        parsed_run, parsed_bid = parse_session_key(sid)
+        owner_run = normalize_session_id(task_id) if (task_id or "").strip() else parsed_run
+        eff_browser = (browser_id or "").strip() or ("" if parsed_bid == "default" else parsed_bid)
         clean_url = (url or "").strip()
         sp = urlsplit(clean_url)
         if sp.scheme not in ("http", "https") or not sp.hostname:
@@ -101,7 +120,7 @@ class ProtocolHttpSessionPool:
         if verb not in ("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"):
             raise ValueError(f"Unsupported HTTP method: {method}")
 
-        jar = self._get_jar(sid, reset=reset_cookies)
+        jar = self._get_jar(sid, reset=reset_cookies, owner_run_id=owner_run)
         if cookies:
             for k, v in cookies.items():
                 if str(k).strip():
@@ -116,7 +135,9 @@ class ProtocolHttpSessionPool:
         safe_save_target: Path | None = None
         if save_to_path and save_to_path.strip():
             # Keep protocol pulls inside this task's artifact folder, mirroring the browser HAR layout.
-            safe_save_target = resolve_artifact_target(save_to_path.strip(), sid)
+            safe_save_target = resolve_artifact_target(
+                save_to_path.strip(), owner_run, browser_id=eff_browser
+            )
             safe_save_target.parent.mkdir(parents=True, exist_ok=True)
             safe_save_target = resolve_sandbox_path(safe_save_target, allow_root=False)
 
