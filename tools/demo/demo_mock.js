@@ -539,6 +539,12 @@
       proxy_rotation_strategy: "round_robin",
       allow_direct_egress_fallback: false,
       block_heavy_media_default: true,
+      yescaptcha_api_base: "https://api.yescaptcha.com",
+      has_yescaptcha_key: false,
+      yescaptcha_key_status: "missing",
+      yescaptcha_key_unreadable: false,
+      yescaptcha_key_bound_base: "",
+      masked_yescaptcha_key: "",
     },
     vaultEntries: [
       { id: "vault_demo1", site: "chat.together.ai", kind: "account", label: "Chat 站点账号", account: "aaffdiwc@hotmail.com", note: "Clerk 单会话模式", status: "active", source: "agent", created_at: NOW - 86400, updated_at: NOW - 600, last_used_at: 0 },
@@ -894,8 +900,61 @@
       return jsonResponse({ app: clone(rtState.app), camoufox: clone(rtState.camoufox), rea: clone(rtState.rea) });
     }
     if (route === "/api/system/settings") {
-      demo.settings = { ...demo.settings, ...body };
+      const DEFAULT_YC_BASE = "https://api.yescaptcha.com";
+      const normalizeYcBase = (raw) => {
+        const s = String(raw || "").trim().replace(/\/+$/, "");
+        return s ? s.replace(/\/(createTask|getTaskResult|getBalance)$/, "") : DEFAULT_YC_BASE;
+      };
+      const prevBase = normalizeYcBase(demo.settings.yescaptcha_api_base);
+      const next = { ...demo.settings, ...body };
+      const nextBase = "yescaptcha_api_base" in body ? normalizeYcBase(body.yescaptcha_api_base) : prevBase;
+      const incomingKey = typeof body.yescaptcha_client_key === "string" ? body.yescaptcha_client_key.trim() : "";
+      if (
+        "yescaptcha_api_base" in body &&
+        demo.settings.has_yescaptcha_key &&
+        !body.clear_yescaptcha_client_key &&
+        !incomingKey &&
+        nextBase !== prevBase
+      ) {
+        return jsonResponse({ detail: "修改 YesCaptcha API Base 时请重新输入 clientKey 或先清除原密钥，已保存密钥仅绑定原服务地址" }, 400);
+      }
+      next.yescaptcha_api_base = nextBase;
+      if (body.clear_yescaptcha_client_key) {
+        next.has_yescaptcha_key = false;
+        next.yescaptcha_key_status = "missing";
+        next.yescaptcha_key_unreadable = false;
+        next.yescaptcha_key_bound_base = "";
+        next.masked_yescaptcha_key = "";
+      } else if (incomingKey) {
+        next.has_yescaptcha_key = true;
+        next.yescaptcha_key_status = "configured";
+        next.yescaptcha_key_unreadable = false;
+        next.yescaptcha_key_bound_base = "";
+        next.masked_yescaptcha_key = incomingKey.length <= 8 ? `${incomingKey.slice(0, 2)}***` : `${incomingKey.slice(0, 6)}...${incomingKey.slice(-4)}`;
+      }
+      delete next.yescaptcha_client_key;
+      delete next.clear_yescaptcha_client_key;
+      demo.settings = next;
       return jsonResponse({ settings: clone(demo.settings) });
+    }
+    if (route === "/api/system/yescaptcha/test" && method === "POST") {
+      const DEFAULT_YC_BASE = "https://api.yescaptcha.com";
+      const normalizeYcBase = (raw) => {
+        const s = String(raw || "").trim().replace(/\/+$/, "");
+        return s ? s.replace(/\/(createTask|getTaskResult|getBalance)$/, "") : DEFAULT_YC_BASE;
+      };
+      const savedBase = normalizeYcBase(demo.settings.yescaptcha_api_base);
+      const targetBase = body && body.api_base !== undefined && body.api_base !== null ? normalizeYcBase(body.api_base) : savedBase;
+      const suppliedKey = typeof body?.client_key === "string" ? body.client_key.trim() : "";
+      if (!suppliedKey) {
+        if (!demo.settings.has_yescaptcha_key) {
+          return jsonResponse({ detail: "尚未配置 YesCaptcha clientKey" }, 400);
+        }
+        if (targetBase !== savedBase) {
+          return jsonResponse({ detail: "已保存的 clientKey 仅绑定原服务地址；测试其他 API Base 时请单独输入 clientKey" }, 400);
+        }
+      }
+      return jsonResponse({ ok: true, balance: 2580 });
     }
     if (route === "/api/system/docker/up") return jsonResponse({ ok: true, note: "演示环境不会执行 docker compose。" });
     if (route === "/api/system/rea/log") {

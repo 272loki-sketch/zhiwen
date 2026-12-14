@@ -29,6 +29,7 @@ from .document_parser import (
     validate_document_fields,
 )
 from .llm_gateway import DEFAULT_MAX_TOKENS, resolve_max_tokens
+from .yescaptcha import DEFAULT_API_BASE as YESCAPTCHA_DEFAULT_API_BASE, normalize_api_base as normalize_yescaptcha_api_base
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DATA_DIR = Path(os.environ.get("WORKBENCH_DATA_DIR", str(PROJECT_ROOT / "data"))).resolve()
@@ -272,6 +273,7 @@ class HostStateStore:
 
         self._vault_master_key = self._load_vault_key()
         self._init_secrets_file()
+        self._migrate_plaintext_yescaptcha_key()
         self._init_db()
         self._init_mail_vault()
 
@@ -369,6 +371,8 @@ class HostStateStore:
                     "mail_credentials": {},
                     "icloud_masters": {},
                     "icloud_prime_token": "",
+                    "yescaptcha_client_key": "",
+                    "yescaptcha_key_api_base": "",
                     "auth": {},
                     "session_secret": "",
                 }
@@ -390,6 +394,8 @@ class HostStateStore:
             data.setdefault("mail_credentials", {})
             data.setdefault("icloud_masters", {})
             data.setdefault("icloud_prime_token", "")
+            data.setdefault("yescaptcha_client_key", "")
+            data.setdefault("yescaptcha_key_api_base", "")
             data.setdefault("auth", {})
             data.setdefault("session_secret", "")
             return data
@@ -1121,6 +1127,70 @@ class HostStateStore:
                 cur = conn.execute("DELETE FROM proxy_entries WHERE id = ?", (proxy_id,))
                 return cur.rowcount > 0
 
+    def _effective_stored_yescaptcha_base(self, sec: dict[str, Any]) -> str:
+        raw_base = str((sec.get("settings") or {}).get("yescaptcha_api_base") or "").strip()
+        if not raw_base:
+            return YESCAPTCHA_DEFAULT_API_BASE
+        try:
+            return normalize_yescaptcha_api_base(raw_base)
+        except Exception:
+            return raw_base.rstrip("/")
+
+    def _migrate_plaintext_yescaptcha_key(self) -> bool:
+        """One-time migration: encrypt legacy plaintext `yescaptcha_client_key` and bind it to its stored base."""
+        with self._lock:
+            sec = self._read_secrets()
+            raw = str(sec.get("yescaptcha_client_key") or "").strip()
+            if not raw:
+                return False
+            changed = False
+            if not raw.startswith(VAULT_PREFIX):
+                sec["yescaptcha_client_key"] = self.encrypt_secret(raw)
+                changed = True
+            if not str(sec.get("yescaptcha_key_api_base") or "").strip():
+                sec["yescaptcha_key_api_base"] = self._effective_stored_yescaptcha_base(sec)
+                changed = True
+            if changed:
+                self._write_secrets(sec)
+            return changed
+
+    def _inspect_yescaptcha_key(self, raw_stored: Any) -> tuple[str, str]:
+        """Inspect stored `yescaptcha_client_key` and return `(plaintext_key, status)`.
+
+        Status is one of:
+        - `"missing"`: no key stored
+        - `"configured"`: stored key decrypted (or legacy plaintext) and usable
+        - `"corrupted"`: ciphertext is stored (`v1:...`) but cannot be decrypted (e.g. vault master key rotated)
+        """
+        raw = str(raw_stored or "").strip()
+        if not raw:
+            return "", "missing"
+        if raw.startswith(VAULT_PREFIX):
+            try:
+                plain = self.decrypt_secret(raw).strip()
+            except ValueError:
+                return "", "corrupted"
+            return (plain, "configured") if plain else ("", "missing")
+        # Legacy plaintext fallback if file was edited outside startup migration.
+        return raw, "configured"
+
+    def _unseal_yescaptcha_key(self, raw_stored: Any) -> str:
+        plain, _ = self._inspect_yescaptcha_key(raw_stored)
+        return plain
+
+    def get_yescaptcha_key_api_base(self) -> str:
+        """Return the normalized API Base the currently saved YesCaptcha key is bound to."""
+        sec = self._read_secrets()
+        if not self._unseal_yescaptcha_key(sec.get("yescaptcha_client_key")):
+            return ""
+        bound = str(sec.get("yescaptcha_key_api_base") or "").strip()
+        if bound:
+            try:
+                return normalize_yescaptcha_api_base(bound)
+            except Exception:
+                return bound.rstrip("/")
+        return self._effective_stored_yescaptcha_base(sec)
+
     # --- Settings ---
     def get_settings(self) -> dict[str, Any]:
         defaults = {
@@ -1130,18 +1200,68 @@ class HostStateStore:
             "default_proxy_protocol": "socks5h",
             "proxy_rotation_strategy": "round_robin",
             "block_heavy_media_default": False,
+            "yescaptcha_api_base": YESCAPTCHA_DEFAULT_API_BASE,
         }
         sec = self._read_secrets()
         saved = sec.get("settings", {})
         merged = {**defaults, **saved}
+        if not str(merged.get("yescaptcha_api_base") or "").strip():
+            merged["yescaptcha_api_base"] = YESCAPTCHA_DEFAULT_API_BASE
         merged["has_icloud_prime_token"] = bool(sec.get("icloud_prime_token"))
         merged["masked_icloud_prime_token"] = mask_secret(str(sec.get("icloud_prime_token") or ""))
+        current_base = self._effective_stored_yescaptcha_base(sec)
+        yc_key, yc_status = self._inspect_yescaptcha_key(sec.get("yescaptcha_client_key"))
+        raw_bound = str(sec.get("yescaptcha_key_api_base") or "").strip()
+        bound_base = ""
+        if raw_bound:
+            try:
+                bound_base = normalize_yescaptcha_api_base(raw_bound)
+            except Exception:
+                bound_base = raw_bound.rstrip("/")
+        if yc_status == "configured" and bound_base and bound_base != current_base:
+            yc_status = "base_mismatch"
+        merged["has_yescaptcha_key"] = yc_status == "configured"
+        merged["yescaptcha_key_status"] = yc_status
+        merged["yescaptcha_key_unreadable"] = yc_status == "corrupted"
+        merged["yescaptcha_key_bound_base"] = bound_base if yc_status == "base_mismatch" else ""
+        merged["masked_yescaptcha_key"] = mask_secret(yc_key) if yc_status == "configured" else ""
         return merged
 
     def update_settings(self, patch: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
             secrets = self._read_secrets()
             cur = secrets.get("settings", {})
+            old_base = self._effective_stored_yescaptcha_base(secrets)
+            existing_raw_key = str(secrets.get("yescaptcha_client_key") or "").strip()
+            existing_key = self._unseal_yescaptcha_key(existing_raw_key)
+            existing_bound_base = str(secrets.get("yescaptcha_key_api_base") or "").strip() or (
+                old_base if existing_raw_key else ""
+            )
+            if existing_bound_base:
+                try:
+                    existing_bound_base = normalize_yescaptcha_api_base(existing_bound_base)
+                except Exception:
+                    existing_bound_base = existing_bound_base.rstrip("/")
+
+            new_base = old_base
+            if "yescaptcha_api_base" in patch:
+                new_base = normalize_yescaptcha_api_base(str(patch["yescaptcha_api_base"] or ""))
+
+            clear_yc = bool(patch.get("clear_yescaptcha_client_key"))
+            incoming_yc_key = (
+                str(patch["yescaptcha_client_key"]).strip()
+                if "yescaptcha_client_key" in patch and patch["yescaptcha_client_key"] is not None
+                else ""
+            )
+            if (
+                "yescaptcha_api_base" in patch
+                and existing_raw_key
+                and not clear_yc
+                and not incoming_yc_key
+                and new_base != existing_bound_base
+            ):
+                raise ValueError("修改 YesCaptcha API Base 时请重新输入 clientKey 或先清除原密钥，已保存密钥仅绑定原服务地址")
+
             for k in (
                 "icloud_prime_url",
                 "allow_direct_egress_fallback",
@@ -1152,16 +1272,44 @@ class HostStateStore:
             ):
                 if k in patch:
                     cur[k] = patch[k]
-            if "icloud_prime_token" in patch and patch["icloud_prime_token"] is not None:
+            if "yescaptcha_api_base" in patch:
+                cur["yescaptcha_api_base"] = new_base
+            if patch.get("clear_icloud_prime_token"):
+                secrets["icloud_prime_token"] = ""
+            elif "icloud_prime_token" in patch and patch["icloud_prime_token"] is not None:
                 tok = str(patch["icloud_prime_token"]).strip()
-                if tok or patch.get("clear_icloud_prime_token"):
+                if tok:
                     secrets["icloud_prime_token"] = tok
+            if clear_yc:
+                secrets["yescaptcha_client_key"] = ""
+                secrets["yescaptcha_key_api_base"] = ""
+            elif incoming_yc_key:
+                secrets["yescaptcha_client_key"] = self.encrypt_secret(incoming_yc_key)
+                secrets["yescaptcha_key_api_base"] = new_base
+            elif existing_key:
+                # Also migrate legacy plaintext keys on any settings save.
+                if not existing_raw_key.startswith(VAULT_PREFIX):
+                    secrets["yescaptcha_client_key"] = self.encrypt_secret(existing_key)
+                if not str(secrets.get("yescaptcha_key_api_base") or "").strip():
+                    secrets["yescaptcha_key_api_base"] = existing_bound_base
             secrets["settings"] = cur
             self._write_secrets(secrets)
         return self.get_settings()
 
     def get_icloud_prime_token(self) -> str:
         return str(self._read_secrets().get("icloud_prime_token") or "").strip()
+
+    def get_yescaptcha_client_key(self, *, api_base: str = "") -> str:
+        sec = self._read_secrets()
+        key = self._unseal_yescaptcha_key(sec.get("yescaptcha_client_key"))
+        if not key:
+            return ""
+        if (api_base or "").strip():
+            target = normalize_yescaptcha_api_base(api_base)
+            bound = self.get_yescaptcha_key_api_base()
+            if bound and target != bound:
+                return ""
+        return key
 
     # --- Built-in Mailbox Vault (Microsoft Graph OAuth2 + iCloud IMAP / Pickup / Prime) ---
     def upsert_icloud_master(

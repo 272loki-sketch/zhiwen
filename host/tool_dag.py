@@ -57,6 +57,7 @@ _BROWSER_TOOLS = {
     "protocol_http_request",
     "proxy_allocate_slot",
     "captcha_driver",
+    "captcha_solve_external",
     "vision_solve_captcha",
     "browser_wait_for_human",
 }
@@ -89,6 +90,10 @@ def resource_keys(tool: str, arguments: dict[str, Any]) -> tuple[str, ...]:
         # Both drive the same visual surface and the same vision provider.
         keys.append(f"browser:{normalize_browser_id(args.get('browser_id'))}")
         keys.append("vision")
+    if tool == "captcha_solve_external":
+        # Serialize per browser (token injection) and per external solver account.
+        keys.append(f"browser:{normalize_browser_id(args.get('browser_id'))}")
+        keys.append("captcha:yescaptcha")
     if tool in ("mail_lease_address", "mail_wait_verification"):
         keys.append(f"mail:{str(args.get('address') or args.get('mailbox') or 'default')}")
     if tool in _EXCLUSIVE_TOOLS:

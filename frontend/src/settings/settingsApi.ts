@@ -1,4 +1,4 @@
-import { del, get, listOf, post } from "@/lib/api";
+import { del, get, listOf, post, put } from "@/lib/api";
 
 export interface ProviderRow {
   id: string;
@@ -145,6 +145,29 @@ export interface AllUpdatesPayload {
   app: AppVersionPayload;
   camoufox: RuntimeStatus;
   rea: RuntimeStatus;
+}
+
+export interface SystemSettings {
+  yescaptcha_api_base?: string;
+  has_yescaptcha_key?: boolean;
+  yescaptcha_key_status?: "missing" | "configured" | "corrupted" | "base_mismatch";
+  yescaptcha_key_unreadable?: boolean;
+  yescaptcha_key_bound_base?: string;
+  masked_yescaptcha_key?: string;
+  [key: string]: unknown;
+}
+
+export async function loadSystemSettings(): Promise<SystemSettings> {
+  const data = await get<{ settings?: SystemSettings }>("/api/system/status");
+  return data.settings ?? {};
+}
+
+export function saveSystemSettings(patch: Partial<SystemSettings> & { clear_yescaptcha_client_key?: boolean }) {
+  return put<{ settings: SystemSettings }>("/api/system/settings", patch);
+}
+
+export function testYesCaptcha(payload?: { api_base?: string; client_key?: string }) {
+  return post<{ ok: boolean; balance?: number | null }>("/api/system/yescaptcha/test", payload ?? {});
 }
 
 export async function loadProviders(): Promise<ProviderRow[]> {

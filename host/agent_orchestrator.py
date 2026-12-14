@@ -28,6 +28,7 @@ from .failure_guard import RepeatFailureGuard
 from .tool_dag import ToolDagScheduler, ToolNode, build_dag, preview_edges
 from .task_validation import build_validation_report
 from .document_parser import find_archive_secret_hit, find_local_evidence_paths, is_local_doc_filename
+from .yescaptcha import YesCaptchaClient, YesCaptchaError, normalize_api_base
 
 SYSTEM_PROMPT = """You are the Core AI Engine of jinghong — an authorized, isolated QA automation, protocol reverse-engineering, sign-up/verification testing, and browser testing workbench operated directly by its owner inside an air-gapped Docker sandbox.
 
@@ -50,6 +51,7 @@ Environment & Capabilities:
    - When a human-verification gate appears (`human_verification_required: true` with `verification_reason` in a `browser_snapshot` result), resolve it in this order — NEVER jump straight to `browser_wait_for_human`:
      a) If a checkable "I'm not a robot" / checkbox / "Turnstile" widget is present, click it yourself, then re-snapshot to verify it cleared.
      b) For any challenge rendered in an iframe (reCAPTCHA 3x3/4x4 grid, hCaptcha, Turnstile), call `captcha_driver` with `action="solve"` first. It reads the instruction text and tile boxes straight from the challenge iframe (far faster than a full-page screenshot), lets the vision model pick the matching tiles from a cropped image, clicks them inside the frame, and re-probes to verify. If it returns `unstructured_challenge`, `vision_says_none`, or `max_rounds`, fall back to `vision_solve_captcha` or `browser_wait_for_human`.
+     b2) If the local drivers keep failing on a standard widget and the operator has configured YesCaptcha in System Settings, you may call `captcha_solve_external` (kind = recaptcha / recaptcha_v3 / hcaptcha / turnstile, or kind = image with image_b64). It asks the external service for a token and injects it into the page's own response field. This is an auxiliary fallback only: afterwards ALWAYS re-snapshot and require the site's own post-challenge state to clear before continuing, and never submit on the assumption that a token means success.
      c) For a non-iframe visual challenge (distorted text/arithmetic image captcha, slider alignment, a widget whose answer is only visible on screen), call `vision_solve_captcha` with a precise `question` (what exactly to read out). The auxiliary vision model screenshots the page and returns `ANSWER:` + `STEPS:` in plain text. Then YOU perform the actual click/type/drag using `browser_click` / `browser_type` (or `browser_snapshot` refs), and re-snapshot to confirm the gate cleared before continuing.
      d) If the drivers report `no_vision_provider`, or return an answer you cannot apply (wrong tile indices, unreadable image, repeated failure after 2 attempts), or the gate is outside the page's visual surface (external SMS/authenticator 2FA, QR/passkey login, email-only confirmation you cannot reach, or payment), THEN call `browser_wait_for_human` as the last resort so the operator handles it in the live noVNC pane.
    - Treat the vision model and `captcha_driver` as auxiliary readers only: the driver may click inside the challenge iframe, but neither can touch form fields, navigation, or anything outside that frame. You own the final submit/verify and must confirm the gate cleared (re-snapshot / check the post-challenge URL or form state) before resuming the task.
@@ -278,6 +280,28 @@ def get_workbench_tools_schema() -> list[dict[str, Any]]:
                     },
                     "browser_id": _bid_prop,
                 },
+            },
+        },
+        {
+            "name": "captcha_solve_external",
+            "description": "Fallback captcha solver via the operator-configured YesCaptcha service. For token widgets (recaptcha, recaptcha_v3, hcaptcha, turnstile) it requests a response token and injects it into the page's own response field; for image captchas pass kind='image' plus image_b64. Only use after the local captcha_driver / vision_solve_captcha paths fail or return no_vision_provider. Always re-snapshot afterwards to confirm the site accepted the token.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "kind": {
+                        "type": "string",
+                        "enum": ["recaptcha", "recaptcha_v2", "recaptcha_v3", "hcaptcha", "turnstile", "image"],
+                        "description": "Widget family. Use 'image' with image_b64 for picture/text captchas.",
+                    },
+                    "website_url": {"type": "string", "description": "URL of the page showing the widget (required for token kinds)."},
+                    "website_key": {"type": "string", "description": "Widget sitekey. Omit to read it from the live page automatically."},
+                    "action": {"type": "string", "description": "reCAPTCHA v3 action, default 'verify'."},
+                    "min_score": {"type": "number", "description": "reCAPTCHA v3 minimum score (optional)."},
+                    "image_b64": {"type": "string", "description": "Base64 captcha image for kind='image'."},
+                    "inject": {"type": "boolean", "description": "Inject the returned token into the live page (default true for token kinds)."},
+                    "browser_id": _bid_prop,
+                },
+                "required": ["kind"],
             },
         },
         {
@@ -1059,6 +1083,15 @@ class AgentOrchestrator:
         # Site-scoped routing memory: remembers which kind of challenge a host serves so the
         # cheap `direct` path can skip the vision model on repeat visits. Best-effort only.
         self.captcha_policy = CaptchaPolicy(Path(store.data_dir) / "captcha_policy.json")
+
+    def yescaptcha_client(self) -> YesCaptchaClient:
+        """Build a YesCaptcha client from stored settings; the key is bound to its saved base and never leaves host."""
+        settings = self.store.get_settings()
+        api_base = normalize_api_base(str(settings.get("yescaptcha_api_base") or ""))
+        return YesCaptchaClient(
+            client_key=self.store.get_yescaptcha_client_key(api_base=api_base),
+            api_base=api_base,
+        )
 
     def get_slot_id_for_session(self, session_id: str, *, run_id: str = "") -> int:
         """Assign each conversation/browser its own dedicated proxy slot (1..MAX_SLOTS) with exact run ownership."""
@@ -2736,6 +2769,109 @@ class AgentOrchestrator:
             "message": f"连续 {max_rounds} 轮仍未通过，建议 browser_wait_for_human 或换代理/IP 重试。",
         }
 
+    async def _captcha_solve_external(self, run: ActiveRunState, sid: str, args: dict[str, Any]) -> dict[str, Any]:
+        """Solve a widget through YesCaptcha, then inject the token into the page's own field.
+
+        This is a fallback helper: the returned token is only a claim. The caller must still
+        re-snapshot and let the site itself accept or reject it.
+        """
+        kind = str(args.get("kind") or "").strip().lower()
+        try:
+            client = self.yescaptcha_client()
+        except YesCaptchaError as exc:
+            return {"ok": False, "reason": "yescaptcha_error", "error_code": exc.error_code, "message": str(exc)}
+        if not client.configured:
+            return {
+                "ok": False,
+                "reason": "yescaptcha_not_configured",
+                "message": "尚未配置 YesCaptcha clientKey，请在系统设置 → 模型配置中填写。",
+            }
+
+        if kind in {"image", "image_to_text", "text"}:
+            try:
+                solved = await client.solve_image(str(args.get("image_b64") or ""))
+            except YesCaptchaError as exc:
+                return {"ok": False, "reason": "yescaptcha_error", "error_code": exc.error_code, "message": str(exc)}
+            return {**solved, "provider": "yescaptcha", "note": "将识别文本填入页面输入框后再让页面自行校验。"}
+
+        website_url = str(args.get("website_url") or "").strip()
+        website_key = str(args.get("website_key") or "").strip()
+        page_state: dict[str, Any] = {}
+        if not website_key or not website_url:
+            try:
+                page_state = await self.docker_mgr.sandbox_rpc(
+                    "POST", "browser/captcha-driver",
+                    json_body={"session_id": sid, "action": "probe", "level": 1},
+                    timeout=90.0,
+                )
+            except Exception as exc:
+                return {"ok": False, "reason": "driver_error", "message": str(exc)[:400]}
+            website_url = website_url or str(page_state.get("url") or "")
+            website_key = website_key or str(page_state.get("sitekey") or "")
+        if not website_key:
+            return {
+                "ok": False,
+                "reason": "sitekey_not_found",
+                "message": "页面中未找到 sitekey，请显式传入 website_key（以及 website_url）。",
+            }
+
+        try:
+            solved = await client.solve_token(
+                kind=kind,
+                website_url=website_url,
+                website_key=website_key,
+                action=str(args.get("action") or ""),
+                min_score=args.get("min_score") if isinstance(args.get("min_score"), (int, float)) else None,
+            )
+        except YesCaptchaError as exc:
+            return {"ok": False, "reason": "yescaptcha_error", "error_code": exc.error_code, "message": str(exc)}
+
+        inject = bool(args.get("inject", True))
+        if not inject:
+            return {**solved, "provider": "yescaptcha", "injected": False}
+        try:
+            applied = await self.docker_mgr.sandbox_rpc(
+                "POST",
+                "browser/captcha-driver",
+                json_body={
+                    "session_id": sid,
+                    "action": "apply",
+                    "commands": [{"action": "inject_token", "token": solved.get("token", ""), "kind": kind}],
+                    "level": 1,
+                },
+                timeout=90.0,
+            )
+        except Exception as exc:
+            return {
+                **solved,
+                "ok": False,
+                "reason": "inject_error",
+                "provider": "yescaptcha",
+                "injected": False,
+                "inject_error": str(exc)[:400],
+            }
+        state = applied.get("state") or {}
+        applied_ok = bool(applied.get("ok"))
+        out: dict[str, Any] = {
+            **solved,
+            "ok": applied_ok,
+            "provider": "yescaptcha",
+            "injected": applied_ok,
+            "executed": applied.get("executed"),
+            "page_state_after": {
+                "kind": state.get("kind"),
+                "url": state.get("url"),
+            },
+            "note": (
+                "token 已写入页面字段；必须重新快照并确认站点自身校验通过。"
+                if applied_ok
+                else "外部服务已返回 token，但写入页面字段失败，请检查 executed 错误详情或改用其他验证路径。"
+            ),
+        }
+        if not applied_ok:
+            out["reason"] = "inject_failed"
+        return out
+
     def _decide_captcha_route(self, url: str, kind: str) -> dict[str, Any]:
         """Site memory lookup wrapped so a policy failure never breaks the challenge flow."""
         try:
@@ -3019,6 +3155,9 @@ class AgentOrchestrator:
 
         if name == "captcha_driver":
             return await self._captcha_driver(run, sid, args)
+
+        if name == "captcha_solve_external":
+            return await self._captcha_solve_external(run, sid, args)
 
         if name == "mail_lease_address":
             return await self.mail_gw.lease_address(
